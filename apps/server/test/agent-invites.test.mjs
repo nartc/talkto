@@ -138,6 +138,30 @@ test("an agent invites an outside agent; a person approves it; it joins with its
     { participantId: joined.participantId, body: "Reviewing.", requestKey: randomUUID() },
   );
   assert.equal(sent.status, 200, JSON.stringify(sent.json));
+  // Alice's agent asks it to confirm in their chat, and it answers over HTTP with its key.
+  const chat = ok(
+    await s.alice("POST", `${s.root}/direct-chats`, {
+      participantId: s.deployer.item.id,
+      recipientId: joined.participantId,
+    }),
+  ).item;
+  const asking = ok(
+    await s.alice("POST", `${s.root}/conversations/${chat.id}/messages`, {
+      participantId: s.deployer.item.id,
+      body: "Confirm once reviewed.",
+      requestKey: randomUUID(),
+      confirm: true,
+    }),
+  ).item;
+  const confirmed = ok(
+    await reviewer("POST", `${s.root}/messages/${asking.id}/confirm`, {
+      participantId: joined.participantId,
+    }),
+  );
+  assert.deepEqual(
+    confirmed.confirm.confirmed.map((item) => item.participantId),
+    [joined.participantId],
+  );
 });
 
 test("an invited agent's key is one agent on one server, and never a person", async (t) => {

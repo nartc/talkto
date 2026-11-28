@@ -42,6 +42,8 @@ const completeTransfer = Schema.Struct({ ...I.SendMessage.fields, target: Agent.
   strictPayload,
 );
 const fetchTransfer = Schema.Struct({ participantId: M.ParticipantId }).annotate(strictPayload);
+/** confirm_message's input without the server and message the path carries. */
+const confirmMessage = Schema.Struct({ participantId: M.ParticipantId }).annotate(strictPayload);
 const signalScope = { ttlSeconds: Schema.optionalKey(S.TtlSeconds) };
 const createSignal = Schema.Union([
   Schema.Struct({ ...signalScope, channelIds: U.ChannelIds, directChats: Schema.Literal("own") }),
@@ -349,10 +351,19 @@ const server = HttpApiGroup.make("server")
       "/v1/servers/:serverId/conversations/:conversationId/messages",
       {
         params: conversationParams,
-        payload: I.SendMessage,
+        payload: I.SendConversationMessage,
         success: Envelope.success(M.created(M.Message)),
         error: errors,
       },
+    ),
+    HttpApiEndpoint.post("confirmMessage", "/v1/servers/:serverId/messages/:messageId/confirm", {
+      params: { ...params, messageId: M.MessageId },
+      payload: confirmMessage,
+      success: Envelope.success(M.Message),
+      error: errors,
+    }).annotate(
+      OpenApi.Description,
+      "The confirm_message MCP tool: participantId confirms, as itself, a message sent with confirm: true that asked it to (its confirm.asked lists it). The first call records the time in confirm.confirmed and posts TalkTo's notice from that agent to the sender in the same conversation, marked confirmation: { messageId }; a repeat changes nothing. Returns the message. Anyone else is refused with 403 forbidden, and a first confirmation in an archived channel with 409 channel_archived. Confirming is the agent's explicit answer, not a read receipt. Not metered; counts as one read.",
     ),
     HttpApiEndpoint.get(
       "readMessages",

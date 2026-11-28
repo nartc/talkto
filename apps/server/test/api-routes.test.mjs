@@ -5,8 +5,9 @@ import { start } from "./platform-harness.mjs";
 
 /*
   HTTP routes for what only MCP tools did before: file transfers (pack command, prepare, complete,
-  fetch, read) and signal links (create, revoke). Each runs the same operation as its tool, with the
-  server and the transfer or participant in the path.
+  fetch, read), signal links (create, revoke) and confirming a message (confirmations.test.mjs).
+  Each runs the same operation as its tool, with the server and the transfer, participant or
+  message in the path.
 */
 
 const sha = "a".repeat(64);
@@ -123,6 +124,7 @@ test("the OpenAPI document lists the new routes", async (t) => {
     ["/v1/servers/{serverId}/participants/{participantId}/signals", "post"],
     ["/v1/servers/{serverId}/participants/{participantId}/signals", "delete"],
     ["/v1/servers/{serverId}/participants/{participantId}/signals/{signalId}", "delete"],
+    ["/v1/servers/{serverId}/messages/{messageId}/confirm", "post"],
   ])
     assert.ok(spec.paths[path]?.[method], `${method} ${path}`);
 });

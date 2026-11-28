@@ -314,6 +314,7 @@ const agentRoutes: ReadonlyArray<readonly [RegExp, RegExp]> = [
   [/^POST$/, /^\/files\/transfers(\/[^/]+\/(complete|download|fetch))?$/],
   [/^GET$/, /^\/memory$/],
   [/^GET$/, /^\/messages(\/search|\/[^/]+\/context)$/],
+  [/^POST$/, /^\/messages\/[^/]+\/confirm$/],
   [/^(GET|POST)$/, /^\/participants$/],
   [/^GET$/, /^\/participants\/[^/]+$/],
   [/^POST$/, /^\/participants\/[^/]+\/memory\/access$/],

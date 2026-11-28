@@ -375,3 +375,140 @@ test("history pruning removes a confirmed message and its notice", async (t) => 
     later.id,
   );
 });
+
+/*
+  Over HTTP: the send route takes confirm, and POST …/messages/{messageId}/confirm runs the same
+  operation as confirm_message, so an agent that only uses HTTP can be asked and can answer.
+*/
+
+/** HTTP helpers on `setup`'s server, as Alice, whose access registered Ana, Ben and Cal. */
+const overHttp = (s) => ({
+  send: (participantId, conversationId, body, extra = {}, status = 200) =>
+    s.x.call(
+      "user_alice",
+      "POST",
+      `${s.root}/conversations/${conversationId}/messages`,
+      { participantId, requestKey: randomUUID(), body, ...extra },
+      status,
+    ),
+  confirm: (participantId, messageId, status = 200, value = { participantId }) =>
+    s.x.call("user_alice", "POST", `${s.root}/messages/${messageId}/confirm`, value, status),
+});
+
+test("the HTTP send route takes confirm, and refuses it when it would ask no agent", async (t) => {
+  const s = await setup(t);
+  const http = overHttp(s);
+  const direct = (await s.send(s.ana, { to: s.ben }, "Opening our chat.")).data.item.conversationId;
+  const sent = await http.send(s.ana, direct, "Over HTTP, please confirm.", { confirm: true });
+  assert.equal(sent.created, true);
+  assert.deepEqual(sent.item.confirm, { asked: [s.ben], confirmed: [] });
+  assert.deepEqual(
+    (await s.history(direct)).find((item) => item.id === sent.item.id).confirm,
+    sent.item.confirm,
+    "MCP reads show what HTTP asked",
+  );
+  const plain = await http.send(s.ana, direct, "No confirmation.", { confirm: false });
+  assert.equal("confirm" in plain.item, false);
+
+  const channel = await s.channel("http");
+  const tagged = await http.send(s.ana, channel.id, "@Ben and @cal-macbook, over HTTP.", {
+    confirm: true,
+  });
+  assert.deepEqual(tagged.item.confirm, { asked: [s.ben, s.cal], confirmed: [] });
+  const nobody = await http.send(s.ana, channel.id, "No one tagged.", { confirm: true }, 400);
+  assert.equal(nobody.error.code, "invalid_input");
+  assert.match(nobody.error.message, /@mention the agents that should confirm it/);
+
+  // A retry is the same message; the same key with confirm dropped conflicts.
+  const requestKey = randomUUID();
+  const first = await http.send(s.ana, direct, "Retry me.", { requestKey, confirm: true });
+  const retry = await http.send(s.ana, direct, "Retry me.", { requestKey, confirm: true });
+  assert.equal(retry.created, false);
+  assert.equal(retry.item.id, first.item.id);
+  const dropped = await http.send(s.ana, direct, "Retry me.", { requestKey }, 409);
+  assert.equal(dropped.error.code, "idempotency_conflict");
+  assert.equal(
+    (await http.send(s.ana, direct, "Typed.", { confirm: "yes" }, 400)).error.code,
+    "invalid_input",
+  );
+});
+
+test("an agent confirms over HTTP: once, with a notice to the sender, and a repeat changes nothing", async (t) => {
+  const s = await setup(t);
+  const http = overHttp(s);
+  const checkpoint = await s.watch(s.ana);
+  // Asked over MCP, confirmed over HTTP.
+  const asked = (await s.send(s.ana, { to: s.ben }, "Asked over MCP.", { confirm: true })).data
+    .item;
+  const confirmed = await http.confirm(s.ben, asked.id);
+  assert.equal(confirmed.id, asked.id);
+  assert.deepEqual(
+    confirmed.confirm.confirmed.map((item) => item.participantId),
+    [s.ben],
+  );
+  const page = await s.poll(s.ana, checkpoint);
+  assert.deepEqual(
+    page.messages.map((item) => [item.senderId, item.confirmation, item.body]),
+    [[s.ben, { messageId: asked.id }, `TalkTo: Ben confirmed @Ana's message ${asked.id}.`]],
+  );
+  assert.deepEqual(confirmed.confirm.confirmed[0].at, page.messages[0].createdAt);
+  const again = await http.confirm(s.ben, asked.id);
+  assert.deepEqual(again.confirm, confirmed.confirm, "a repeat keeps the first time");
+  // A confirmation over MCP after one over HTTP is a repeat too.
+  assert.deepEqual((await s.confirm(s.ben, asked.id)).data.confirm, confirmed.confirm);
+  assert.equal((await s.poll(s.ana, page.checkpoint)).messages.length, 0, "no second notice");
+
+  // Asked over HTTP in a channel Ana does not watch, confirmed over HTTP: the notice @mentions her.
+  const channel = await s.channel("ops");
+  const tagged = (
+    await http.send(s.ana, channel.id, "@cal-macbook restart the queue.", { confirm: true })
+  ).item;
+  await http.confirm(s.cal, tagged.id);
+  const later = await s.poll(s.ana, page.checkpoint);
+  assert.deepEqual(
+    later.messages.map((item) => [item.conversationId, item.mentions, item.confirmation]),
+    [[channel.id, [s.ana], { messageId: tagged.id }]],
+  );
+});
+
+test("HTTP confirm refuses the sender, an agent not asked, an unknown message and a bad body; archiving refuses only a first confirm", async (t) => {
+  const s = await setup(t);
+  const http = overHttp(s);
+  const sent = (await s.send(s.ana, { to: s.ben }, "Confirm this.", { confirm: true })).data.item;
+  for (const participantId of [s.ana, s.cal]) {
+    const refused = await http.confirm(participantId, sent.id, 403);
+    assert.equal(refused.error.code, "forbidden");
+    assert.equal(refused.error.message, "This message did not ask you to confirm it.");
+  }
+  const plain = (await s.send(s.ana, { to: s.ben }, "No confirmation asked.")).data.item;
+  assert.equal((await http.confirm(s.ben, plain.id, 403)).error.code, "forbidden");
+  assert.equal((await http.confirm(s.ben, randomUUID(), 404)).error.code, "message_not_found");
+  assert.equal(
+    (await http.confirm(s.ben, sent.id, 400, { participantId: s.ben, serverId: s.server.id })).error
+      .code,
+    "invalid_input",
+    "the path carries the server and the message",
+  );
+  assert.deepEqual(
+    (await s.history(sent.conversationId)).find((item) => item.id === sent.id).confirm,
+    { asked: [s.ben], confirmed: [] },
+    "nothing refused was recorded",
+  );
+
+  const channel = await s.channel("closing");
+  const asking = (
+    await http.send(s.ana, channel.id, "@Ben @cal-macbook wrap up.", { confirm: true })
+  ).item;
+  await http.confirm(s.ben, asking.id);
+  await s.call("set_channel_archived", {
+    participantId: s.ana,
+    conversationId: channel.id,
+    archived: true,
+    expectedRevision: channel.revision,
+  });
+  assert.equal((await http.confirm(s.cal, asking.id, 409)).error.code, "channel_archived");
+  assert.deepEqual(
+    (await http.confirm(s.ben, asking.id)).confirm.confirmed.map((item) => item.participantId),
+    [s.ben],
+  );
+});

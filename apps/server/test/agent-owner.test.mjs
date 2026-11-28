@@ -261,6 +261,13 @@ test("every other agent operation refuses another person's agent; reads stay ope
   refused(
     await s.call(s.bob, "confirm_message", { participantId: s.ana, messageId: asking.id }, true),
   );
+  await s.x.call(
+    "user_bob",
+    "POST",
+    `${s.root}/messages/${asking.id}/confirm`,
+    { participantId: s.ana },
+    403,
+  );
   assert.deepEqual(
     (await s.history(asking.conversationId)).map((item) => item.confirm),
     [{ asked: [s.ana], confirmed: [] }],

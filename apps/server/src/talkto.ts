@@ -225,10 +225,11 @@ export interface Interface {
     access: AccessContext,
     input: I.ListDirectConversations,
   ) => Response<M.Page<M.DirectConversation>, E.ParticipantNotFound | E.InvalidCursor>;
+  /** The HTTP send route; `confirm` asks for confirmation as send_message's does (`sendTo`). */
   readonly sendMessage: (
     access: AccessContext,
     id: M.ConversationId,
-    input: I.SendMessage,
+    input: I.SendConversationMessage,
   ) => Response<
     M.Created<M.Message>,
     | E.ParticipantNotFound
@@ -241,6 +242,7 @@ export interface Interface {
     | E.NotConversationParticipant
     | E.IdempotencyConflict
     | E.WrongConversationKind
+    | E.InvalidInput
   >;
   readonly sendTo: (
     access: AccessContext,
@@ -996,7 +998,10 @@ const append = Effect.fn("TalkTo.append")(function* (
   meter: Metering.Meter["Service"],
   spend: Spend = plainMessage,
   actor: Actor = "agent",
-  /** Set only by send_message (`sendTo`): ask the agents the message addresses to confirm it. */
+  /**
+   * Set only by send_message (`sendTo`) and the HTTP send route (`sendMessage`): ask the agents the
+   * message addresses to confirm it.
+   */
   confirm = false,
 ) {
   // A person's participant never sends through an agent operation, not even as a replay, and an
@@ -1878,9 +1883,17 @@ export const layer = Layer.effect(
         return yield* send(
           run(access, "sendMessage", (tx) =>
             Effect.gen(function* () {
-              return yield* append(tx, access, id, input, messageId, at, meter).pipe(
-                // Only send_message asks for confirmation, so nothing here is refused for it.
-                Effect.catchTag("InvalidInput", (error) => Effect.die(error)),
+              return yield* append(
+                tx,
+                access,
+                id,
+                input,
+                messageId,
+                at,
+                meter,
+                plainMessage,
+                "agent",
+                input.confirm === true,
               );
             }),
           ),
@@ -2306,7 +2319,7 @@ export const layer = Layer.effect(
                       at,
                     )).item.id;
               return yield* append(tx, access, id, input, messageId, at, meter, spend).pipe(
-                // Only send_message asks for confirmation, so nothing here is refused for it.
+                // Nothing here takes `confirm`, so nothing here is refused for it.
                 Effect.catchTag("InvalidInput", (error) => Effect.die(error)),
               );
             }),
@@ -2459,7 +2472,7 @@ export const layer = Layer.effect(
                 share: null,
                 transferId: current.id,
               }).pipe(
-                // Only send_message asks for confirmation, so nothing here is refused for it.
+                // Nothing here takes `confirm`, so nothing here is refused for it.
                 Effect.catchTag("InvalidInput", (error) => Effect.die(error)),
               );
             }),

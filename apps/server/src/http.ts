@@ -452,6 +452,19 @@ const handlers = HttpApiBuilder.group(Api, "server", (routes) =>
           (access) => service.sendMessage(access, params.conversationId, payload),
           { operation: "sendMessage", kind: "send" },
         ),
+      confirmMessage: ({ params, payload }) =>
+        respond(
+          reads,
+          params.serverId,
+          (access) =>
+            service.confirmMessage(access, {
+              serverId: params.serverId,
+              participantId: payload.participantId,
+              messageId: params.messageId,
+            }),
+          // Like the tool: a write that counts as one read (`Reads.classify`).
+          { operation: "confirmMessage", participantId: payload.participantId },
+        ),
       readMessages: ({ params, query }) =>
         respond(
           reads,
