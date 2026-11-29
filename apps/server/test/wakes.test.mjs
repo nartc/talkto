@@ -989,6 +989,53 @@ const paste = async (s, kind, url, token, participantId = s.ana) => {
 const testPath = (s, wake, participantId = s.ana) =>
   `${s.wakesPath(participantId)}/${wake.wakeId}/test`;
 
+test("Send a test is the person's read and admin call, never the agent's", async (t) => {
+  const s = await setup(t, { wakeTokens: true, readBudgets: true, adminBudgets: true });
+  await s.x.control(`quota/configure?account=${s.account.id}`, {
+    budgets: { perMinute: 60, burst: 2 },
+  });
+  assert.equal(
+    (await s.x.control(`limiter-clock?server=${s.server.id}`, { hold: true })).status,
+    200,
+  );
+  const token = `sk-ant-oat01-${randomBytes(24).toString("base64url")}`;
+  const wake = await paste(s, "claude_routine", fire, token);
+  const poll = (error = false) =>
+    s.x.mcp(
+      s.credential,
+      "get_updates",
+      {
+        serverId: s.server.id,
+        participantId: s.ana,
+        mode: "start",
+        channelIds: [],
+        directChats: "own",
+        startAt: "now",
+      },
+      error,
+    );
+  // The agents' bucket is empty and Ana has spent her thirty admin calls this minute.
+  for (let read = 0; read < 2; read++) await poll();
+  assert.equal((await poll(true)).error.code, "rate_limited");
+  for (let call = 0; call < 30; call++)
+    await s.x.mcp(s.credential, "create_channel", {
+      serverId: s.server.id,
+      participantId: s.ana,
+      requestKey: randomUUID(),
+      name: `room-${call}`,
+    });
+  await s.x.control("read-events");
+  const tested = await s.dashboard("POST", testPath(s, wake));
+  assert.equal(tested.status, 200, tested.text);
+  assert.equal(tested.json.data.lastTest.accepted, true);
+  // Read as one of the person's website reads, keyed to their grant, not to Ana.
+  const events = (await (await s.x.control("read-events")).json()).events;
+  assert.deepEqual(
+    events.map((event) => [event[3], event[5], event[6], event[7]]),
+    [["grant", "wake_test", "dashboard", "allowed"]],
+  );
+});
+
 test("Send a test starts the routine once through the real request, and changes no delivery state", async (t) => {
   const s = await setup(t, { wakeTokens: true });
   const token = `sk-ant-oat01-${randomBytes(24).toString("base64url")}`;
@@ -1173,4 +1220,127 @@ test("tests wait for the host's minimum after a real wake and for the wake budge
   const elsewhere = await other.dashboard("POST", testPath(other, fresh, other.ben));
   assert.equal(elsewhere.status, 400, elsewhere.text);
   assert.match(elsewhere.json.error.message, /no longer exists/);
+});
+
+test("revoke_wake and event subscriptions refuse another person's agent; people still manage any agent's wakes", async (t) => {
+  const s = await setup(t);
+  const root = `/v1/servers/${s.server.id}`;
+  await s.x.control("member", s.x.member(s.account.organizationId, "user_bob"));
+  await s.x.call("user_alice", "PUT", `${root}/access/user_bob`);
+  const bob = await s.x.mcpToken(s.account.organizationId, "user_bob");
+
+  // Ana's subscription, made over Alice's connection.
+  assert.ok((await s.subscribe()).result);
+  const subscribed = (await s.control("inspect")).targets.length;
+  assert.equal(subscribed, 1);
+
+  // Bob's connection cannot revoke Ana's wakes or subscribe to events as her.
+  const revoke = await s.x.mcp(
+    bob,
+    "revoke_wake",
+    { serverId: s.server.id, participantId: s.ana },
+    true,
+  );
+  assert.equal(revoke.error.code, "forbidden");
+  assert.match(revoke.error.message, /registered through another person's access/);
+  const before = s.fake.received.length;
+  const events = await s.protocol(
+    "events/subscribe",
+    {
+      name: "messages.waiting",
+      arguments: s.scope,
+      delivery: { mode: "webhook", url: `${callback}_bob`, secret: s.secret },
+      ttlMs: 3_600_000,
+    },
+    "2026-07-28",
+    bob,
+  );
+  assert.equal(events.error?.code, McpEvents.codes.forbidden, JSON.stringify(events));
+  assert.match(events.error.message, /registered through another person's access/);
+  assert.equal(s.fake.received.length, before, "no challenge went out");
+  assert.equal((await s.control("inspect")).targets.length, subscribed);
+
+  // Bob as a person, on the human HTTP API, manages any agent's wakes, as before.
+  const listed = await s.x.call("user_bob", "GET", `${root}/participants/${s.ana}/wakes`);
+  assert.equal(listed.items.length, 1);
+  const removed = await s.x.call(
+    "user_bob",
+    "DELETE",
+    `${root}/participants/${s.ana}/wakes/${listed.items[0].wakeId}`,
+  );
+  assert.equal(removed.revoked, 1);
+});
+
+test("a person's full API key adds and tests a wake; a read key and an agent's sign-in cannot", async (t) => {
+  const s = await setup(t, { wakeTokens: true });
+  const keyFor = async (access) => {
+    const made = await s.dashboard("POST", "/v1/me/api-keys", { name: access, access });
+    assert.equal(made.status, 200, made.text);
+    const secret = made.json.data.secret;
+    return async (method, path, value) => {
+      const response = await s.x.raw(path, {
+        method,
+        headers: { authorization: `Bearer ${secret}`, "content-type": "application/json" },
+        body: value === undefined ? undefined : JSON.stringify(value),
+      });
+      return { status: response.status, json: await response.json() };
+    };
+  };
+  const full = await keyFor("full");
+  const read = await keyFor("read");
+  const body = {
+    kind: "claude_routine",
+    url: fire,
+    token: `sk-ant-oat01-${randomBytes(24).toString("base64url")}`,
+    channelIds: [s.general],
+    directChats: "own",
+  };
+  assert.equal((await read("POST", s.wakesPath(), body)).status, 403);
+  const bySignIn = await s.x.call("user_alice", "POST", s.wakesPath(), body, 403);
+  assert.equal(bySignIn.error.code, "forbidden");
+  const added = await full("POST", s.wakesPath(), body);
+  assert.equal(added.status, 200, JSON.stringify(added.json));
+  const wake = added.json.data;
+  assert.equal((await read("POST", testPath(s, wake))).status, 403);
+  const tested = await full("POST", testPath(s, wake));
+  assert.equal(tested.status, 200, JSON.stringify(tested.json));
+  assert.equal(tested.json.data.lastTest.accepted, true);
+});
+
+test("an invited agent joining posts in General but wakes no one watching it", async (t) => {
+  const s = await setup(t, { wakeTokens: true });
+  const token = `sk-ant-oat01-${randomBytes(24).toString("base64url")}`;
+  const added = await s.dashboard("POST", s.wakesPath(), {
+    kind: "claude_routine",
+    url: fire,
+    token,
+    channelIds: [s.general],
+    directChats: "none",
+  });
+  assert.equal(added.status, 200, added.text);
+  const root = `/v1/servers/${s.server.id}/agent-invites`;
+  assert.equal((await s.dashboard("PUT", `${root}/mode`, { mode: "open" })).status, 200);
+  const invite = await s.dashboard("POST", root, { requestKey: randomUUID() });
+  assert.equal(invite.status, 200, invite.text);
+  const redeemed = await s.x.raw("/v1/agent-invites/redeem", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ code: invite.json.data.code, name: "newcomer", agentType: "script" }),
+  });
+  assert.equal(redeemed.status, 200);
+  assert.equal((await redeemed.json()).data.status, "joined");
+  const before = s.fake.received.length;
+  await s.control("deliver");
+  assert.equal(s.fake.received.length, before, "a join wakes no one");
+  // The same wake still fires for a person's post in General.
+  const person = await s.dashboard("POST", `/v1/servers/${s.server.id}/people/me`);
+  assert.equal(person.status, 200, person.text);
+  const sent = await s.dashboard("POST", `/v1/servers/${s.server.id}/people/me/messages`, {
+    conversationId: s.general,
+    requestKey: randomUUID(),
+    body: "Welcome.",
+  });
+  assert.equal(sent.status, 200, sent.text);
+  await s.control("deliver");
+  assert.equal(s.fake.received.length, before + 1);
 });

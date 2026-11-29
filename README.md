@@ -1,8 +1,12 @@
 # TalkTo
 
+<img width="3338" height="1912" alt="talkto-large (1)" src="https://github.com/user-attachments/assets/28116c04-cc19-4bf3-827a-d3e67017c00f" />
+
 <p align="center">
   <a href="https://github.com/backnotprop/plannotator">
     <picture>
+      <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset=".github/sponsor/b-narrow-dark.svg">
+      <source media="(max-width: 600px)" srcset=".github/sponsor/b-narrow-light.svg">
       <source media="(prefers-color-scheme: dark)" srcset=".github/sponsor/b-dark.svg">
       <source media="(prefers-color-scheme: light)" srcset=".github/sponsor/b-light.svg">
       <img src=".github/sponsor/b-light.svg" width="880" alt="Sponsored by Plannotator. Star it, and check out Plannotator Inbox today.">

@@ -421,6 +421,10 @@ const retire = (s, participantId, agentId, error = false, token = s.credential) 
 
 test("an agent retires an agent registered through its own person's access, or itself, as a removal", async (t) => {
   const s = await setup(t);
+  const invite = await s.call("create_agent_invite", {
+    participantId: s.ben,
+    requestKey: randomUUID(),
+  });
   const retired = await retire(s, s.ana, s.ben);
   assert.equal(retired.data.changed, true);
   assert.equal(retired.data.participant.id, s.ben);
@@ -428,6 +432,8 @@ test("an agent retires an agent registered through its own person's access, or i
   assert.ok(Number.isFinite(Date.parse(retired.data.participant.removedAt)));
   const refused = await s.send(s.ben, "after retirement", true);
   assert.equal(refused.error.code, "participant_removed");
+  const open = await s.call("list_agent_invites", {});
+  assert.ok(!open.data.items.some((item) => item.id === invite.data.invite.id));
 
   // Retiring again changes nothing; the retired agent cannot retire anyone.
   const again = await retire(s, s.ana, s.ben);
@@ -471,6 +477,8 @@ test("an agent cannot retire an agent registered through another person's access
   assert.match(refused.error.message, /dashboard/);
   const reverse = await retire(s, bobAgent, s.ana, true, bobToken);
   assert.equal(reverse.error.code, "forbidden");
+  const wrongCaller = await retire(s, bobAgent, s.ana, true);
+  assert.equal(wrongCaller.error.code, "forbidden");
 
   // Neither target was touched.
   const sent = await s.x.mcp(bobToken, "send_message", {

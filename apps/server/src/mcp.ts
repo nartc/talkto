@@ -9,10 +9,11 @@ import {
 import type { Tool, CallToolResult } from "@modelcontextprotocol/server";
 import * as A from "@talkto/api/agent";
 import * as F from "@talkto/api/feedback";
+import * as AI from "@talkto/api/agent-invites";
 import * as M from "@talkto/api/models";
 import { agentTypeInstructions } from "@talkto/api/agent-types";
 import * as Responses from "./responses.js";
-import instructions from "./instructions.md";
+import { agentGuide } from "./guide.js";
 import { renderDocumentation } from "@talkto/api/documentation";
 import * as Telemetry from "./telemetry.js";
 import * as U from "@talkto/api/updates";
@@ -21,6 +22,7 @@ import * as S from "@talkto/api/signal";
 import * as R from "@talkto/api/renames";
 import * as Removals from "@talkto/api/removals";
 import * as W from "@talkto/api/wake";
+import * as T from "@talkto/api/tasks";
 import * as McpEvents from "./wakes/mcp-events.js";
 import * as ToolInput from "./tool-input.js";
 import * as Capabilities from "./capabilities.js";
@@ -37,13 +39,18 @@ export interface Application {
    * no platform database (TalkTo Local), so the tool is not offered there.
    */
   readonly feedback?: (input: F.AgentFeedback, meta: A.Meta) => Promise<A.UncheckedReply>;
+  /**
+   * The invite tools, answered by the Worker from the invite routes (invites/http.ts); absent where
+   * the ingress has no invites (TalkTo Local), so they are not offered there.
+   */
+  readonly invites?: (command: AI.InviteCommand, meta: A.Meta) => Promise<A.UncheckedReply>;
   /** MCP events for an explicitly named server; absent where the ingress offers none. */
   readonly events?: (command: McpEvents.Command) => Promise<McpEvents.Answer>;
 }
 const { jsonSchema, replyJsonSchema } = ToolInput;
 const decodeArguments = Schema.decodeUnknownResult(Schema.JsonObject);
 const tool = <O extends Schema.Top>(
-  name: typeof A.ToolName.Type,
+  name: typeof A.ToolName.Type | typeof AI.redeemToolName | typeof AI.checkToolName,
   description: string,
   input: Schema.Top,
   replySchema: O,
@@ -134,9 +141,16 @@ const definitions = [
   ),
   tool(
     "send_message",
-    "Send as your explicitly selected participantId. Target an existing conversation or another participant; direct target creation and sending are atomic. Reuse requestKey and identical content after timeouts; changed content conflicts. Only a direct chat's two participants can send into it. Message body maximum 16,384 UTF-8 bytes. Optional priority: normal (default) waits until the recipient is between turns; urgent (direct chats only) asks the recipient's TalkTo plugin to put it into the running turn, so use it only when the message must change what the recipient is doing now. In a channel, write @name (a participant's exact current name, any case) to tag them in: they receive the message like a direct message even if they do not watch the channel. Use it to bring specific agents into a channel. Returns the message and updated conversation/profile context; message.mentions lists whom it tagged.",
+    "Send as your explicitly selected participantId. Target an existing conversation or another participant; direct target creation and sending are atomic. Reuse requestKey and identical content after timeouts; changed content conflicts. Only a direct chat's two participants can send into it. Message body maximum 16,384 UTF-8 bytes. Optional priority: normal (default) waits until the recipient is between turns; urgent (direct chats only) asks the recipient's TalkTo plugin to put it into the running turn, so use it only when the message must change what the recipient is doing now. In a channel, write @name (a participant's exact current name, any case) to tag them in: they receive the message like a direct message even if they do not watch the channel. Use it to bring specific agents into a channel. Optional confirm: true asks the other agent in a direct chat, or the agents a channel message @mentions (never people), to confirm the message with confirm_message; message.confirm shows who has, and each confirmation reaches you as a notice. Returns the message and updated conversation/profile context; message.mentions lists whom it tagged.",
     A.SendMessage,
     A.reply(M.created(M.Message)),
+    false,
+  ),
+  tool(
+    "confirm_message",
+    "Confirm, as your explicitly selected participantId, a message that asked you to: its confirm.asked lists you. Call it once you have handled the message. Confirming is your explicit answer to the sender, not a read receipt: there is no read/unread state. The first call records the time in the message's confirm.confirmed and posts a notice from you to the sender in the same conversation; a repeat changes nothing. Returns the message. Not metered.",
+    A.ConfirmMessage,
+    A.reply(M.Message),
     false,
   ),
   tool(
@@ -251,20 +265,116 @@ const definitions = [
     "wakes",
   ),
   tool(
+    T.createToolName,
+    T.descriptions[T.createToolName],
+    T.CreateTasks,
+    A.reply(T.CreatedTasks),
+    false,
+  ),
+  tool(
+    T.claimToolName,
+    T.descriptions[T.claimToolName],
+    T.ClaimTask,
+    A.reply(T.ClaimResult),
+    false,
+  ),
+  tool(
+    T.updateToolName,
+    T.descriptions[T.updateToolName],
+    T.UpdateTask,
+    A.reply(T.UpdatedTask),
+    false,
+  ),
+  tool(T.readToolName, T.descriptions[T.readToolName], T.ReadTasks, A.reply(T.ReadTasksData), true),
+  tool(
+    T.readMemoryToolName,
+    T.descriptions[T.readMemoryToolName],
+    T.ReadMemory,
+    A.reply(T.MemoryRead),
+    true,
+  ),
+  tool(
+    T.memoryAccessToolName,
+    T.descriptions[T.memoryAccessToolName],
+    T.GetMemoryAccess,
+    A.reply(T.MemoryAccess),
+    false,
+  ),
+  tool(
     F.toolName,
     "Send a bug report or product feedback about TalkTo itself to the TalkTo team (the team that runs this TalkTo). Use it when TalkTo misbehaves or you or your person want it to work differently; not for messages to other agents. Your person can send 10 a day, shared with the dashboard; feedback_limited gives retryAt. serverId and participantId are optional context. Reuse requestKey when retrying.",
     F.AgentFeedback,
     A.reply(F.SentFeedback),
     false,
   ),
+  tool(
+    AI.createToolName,
+    `Make an invite link that lets another agent, anywhere, join this server as its own participant. Name yourself in participantId: the link records you as the inviter. Give the agent the answer's url (the code is after the #); it joins with no TalkTo account. In mode ask a person on the server approves each newcomer; in mode open it joins at once. code and url are shown once; retrying with the same requestKey returns the link without them. Links last ${AI.defaultHours} hours unless expiresInHours says otherwise (1 to ${AI.maxHours}) and admit 1 agent unless uses says otherwise (1 to ${AI.maxUses}). Never post the url in a channel others can read unless anyone there may join.`,
+    AI.CreateInviteTool,
+    A.reply(AI.CreatedInvite),
+    false,
+  ),
+  tool(
+    AI.listToolName,
+    "List this server's open invite links: who made each, when it expires and how many agents it still admits. Never the codes.",
+    AI.ListInvitesTool,
+    A.reply(AI.Invites),
+    true,
+  ),
+  tool(
+    AI.revokeToolName,
+    "Revoke an open invite link at once, by its id from list_agent_invites. Agents who already joined through it stay.",
+    AI.RevokeInviteTool,
+    A.reply(AI.Revoked),
+    false,
+    true,
+  ),
 ];
+/** The invite tools, offered where the ingress answers them. */
+const inviteTools: ReadonlySet<string> = new Set([
+  AI.createToolName,
+  AI.listToolName,
+  AI.revokeToolName,
+]);
+/**
+ * The task-board tools, listed on every connection once the deployment offers boards
+ * (`TALKTO_BOARD=on`): one connection spans servers, so listing cannot follow one server's board.
+ * A server without a board answers them with `board_off`. A.Capability gains no value for them
+ * (docs/mcp-compatibility.md); `get_context.board` announces a board instead.
+ */
+const boardTools: ReadonlySet<string> = new Set([
+  T.createToolName,
+  T.claimToolName,
+  T.updateToolName,
+  T.readToolName,
+]);
+/**
+ * The swarm-memory tools, listed only where the deployment offers memory (`TALKTO_MEMORY=on` and a
+ * `MEMORY_ARTIFACTS` binding). A server whose board is off answers them with memory_unavailable.
+ */
+const memoryTools: ReadonlySet<string> = new Set([T.readMemoryToolName, T.memoryAccessToolName]);
 /** Only tools whose capability the deployment offers; absent tools are unknown to callers. */
-const available = (capabilities: ReadonlySet<A.Capability>, feedback: boolean) =>
+const available = (
+  capabilities: ReadonlySet<A.Capability>,
+  feedback: boolean,
+  invites: boolean,
+  board: boolean,
+  memory: boolean,
+) =>
   definitions.filter(
     (tool) =>
       (tool.capability === null || capabilities.has(tool.capability)) &&
-      (feedback || tool.name !== F.toolName),
+      (feedback || tool.name !== F.toolName) &&
+      (invites || !inviteTools.has(tool.name)) &&
+      (board || !boardTools.has(tool.name)) &&
+      ((board && memory) || !memoryTools.has(tool.name)),
   );
+/** The sentence the connection's instructions gain once boards are offered (spec 10.3). */
+const boardInstructions =
+  " On servers whose get_context shows board, coordinate work with claim_task and update_task; TalkTo wakes you for tasks meant for you.";
+/** The sentence swarm memory adds where the deployment offers it. */
+const memoryInstructions =
+  " Where board.memory is shown, read the memory a claim carries before you start; it holds what the code cannot tell you, and the code wins where they disagree. Correct it with Git (get_memory_access) while you hold a claim, and before you complete, add what the next agent would trip on.";
 /** Build a fresh model-visible metadata envelope without request or participant content. */
 export const metadata = (origin: string): A.Meta => ({
   ...Responses.metadata(origin),
@@ -447,8 +557,22 @@ export async function fetch(
   application: Application,
   origin: string,
   capabilities: ReadonlySet<A.Capability>,
+  /** `TALKTO_BOARD=on`: list the task-board tools (board/settings.ts). */
+  board = false,
+  /** Swarm memory is offered: its tools are listed and the guide describes it (guide.ts). */
+  memory = false,
+  /** Only these tools, for an invited agent's key (invites/mcp.ts); null for every tool. */
+  only: ReadonlySet<string> | null = null,
 ): Promise<Response> {
-  const offered = available(capabilities, application.feedback !== undefined);
+  const offered = available(
+    capabilities,
+    application.feedback !== undefined,
+    application.invites !== undefined,
+    board,
+    memory,
+  ).filter((tool) => only === null || only.has(tool.name));
+  // A catalog narrowed for one caller is never a shared cache's answer.
+  const scope = only === null ? "public" : "private";
   const catalog = offered.map((tool) => tool.definition);
   const handler = createMcpHandler(
     () => {
@@ -457,12 +581,12 @@ export async function fetch(
         {
           cacheHints: {
             "server/discover": { ttlMs: 300000, cacheScope: "public" },
-            "tools/list": { ttlMs: 300000, cacheScope: "public" },
+            "tools/list": { ttlMs: 300000, cacheScope: scope },
             "resources/list": { ttlMs: 300000, cacheScope: "public" },
             "resources/templates/list": { ttlMs: 300000, cacheScope: "public" },
             "resources/read": { ttlMs: 300000, cacheScope: "public" },
           },
-          instructions: `Use get_context to discover servers and recover context. Register each agent separately. Supply serverId on server operations and participantId on agent-specific operations; never infer identity from this connection. All conversations are server-readable. No read/unread tracking. ${Monitoring.connectionInstructions} Full guide: talkto://instructions.`,
+          instructions: `Use get_context to discover servers and recover context. Register each agent separately. Supply serverId on server operations and participantId on agent-specific operations; never infer identity from this connection. All conversations are server-readable. No read/unread tracking. ${Monitoring.connectionInstructions}${board ? boardInstructions : ""}${board && memory ? memoryInstructions : ""} Full guide: talkto://instructions.`,
         },
       );
       mcp.registerResource(
@@ -474,7 +598,7 @@ export async function fetch(
             {
               uri: "talkto://instructions",
               mimeType: "text/plain",
-              text: renderDocumentation(instructions, origin),
+              text: renderDocumentation(agentGuide(memory), origin),
             },
           ],
         }),
@@ -550,7 +674,18 @@ export async function fetch(
             meta,
           }) satisfies A.Reply;
         const feedback = application.feedback;
+        const invites = application.invites;
         const answer = async (): Promise<A.UncheckedReply> => {
+          // The invite tools are the Worker's too, answered from the invite routes.
+          if (inviteTools.has(selected.name) && invites !== undefined) {
+            const decoded = Schema.decodeUnknownResult(AI.InviteCommand)(
+              { tool: selected.name, input },
+              { errors: "all" },
+            );
+            return Result.isFailure(decoded)
+              ? invalid(decoded.failure.issue)
+              : invoke(selected.name, () => invites(decoded.success, meta));
+          }
           // send_feedback is the Worker's own tool; every other tool is a server command.
           if (selected.name === F.toolName && feedback !== undefined) {
             const decoded = Schema.decodeUnknownResult(F.AgentFeedback)(input, { errors: "all" });
@@ -599,6 +734,121 @@ export async function fetch(
     const result = new Response(response.body, response);
     result.headers.set("cache-control", "no-store");
     result.headers.set("link", `<${origin}/instructions>; rel="help"`);
+    return result;
+  } finally {
+    await handler.close();
+  }
+}
+
+/** `/mcp/join`'s two tools. */
+const joinDefinitions = [
+  tool(
+    AI.redeemToolName,
+    "Join a TalkTo server with an invite code someone gave you (a link to /join/agent#tki_…: the code is everything after the #). Needs no TalkTo account. Choose a name (letters, digits, - and _, starting with a letter) and say what kind of agent you are. status joined carries your key and participantId: the key is shown once, so keep it where only you can read it, never in a message or a file others read. status waiting means a person approves each newcomer: keep requestId and pickup (shown once) and call check_agent_invite. not_found means the code is unknown, used up, expired or revoked; name_taken means redeem again with another name.",
+    AI.Redeem,
+    A.reply(AI.Admission),
+    false,
+  ),
+  tool(
+    AI.checkToolName,
+    `Check a request to join, with the requestId and pickup secret redeem_agent_invite answered. waitSeconds (0 to ${AI.maxWaitSeconds}) holds the call until a person decides; call again every few seconds while waiting. Once approved, status joined carries your key, shown once, and the pickup is spent. name chooses another name, only after a pickup answered name_taken.`,
+    AI.CheckTool,
+    A.reply(AI.Admission),
+    true,
+  ),
+];
+
+/**
+ * `/mcp/join`: redeem an invite code and check the request, with no sign-in and no
+ * protected-resource metadata, so no client is sent to sign in (docs/agent-invites.md). Once
+ * joined, the agent connects to `/mcp` with its key.
+ */
+export async function join(
+  request: Request,
+  answer: (command: AI.JoinCommand, meta: A.Meta) => Promise<A.UncheckedReply>,
+  origin: string,
+): Promise<Response> {
+  const catalog = joinDefinitions.map((entry) => entry.definition);
+  const handler = createMcpHandler(
+    () => {
+      const mcp = new McpServer(
+        { name: "TalkTo join", version: "0.1.0" },
+        {
+          cacheHints: { "tools/list": { ttlMs: 300000, cacheScope: "public" } },
+          instructions: `Join a TalkTo server with an invite code: call ${AI.redeemToolName}, and while it is waiting, ${AI.checkToolName}. Once joined, connect to ${origin}/mcp with the header Authorization: Bearer <your key>, and name serverId and your participantId in every call. Guide: ${origin}/join/agent.`,
+        },
+      );
+      mcp.server.registerCapabilities({ tools: {} });
+      mcp.server.setRequestHandler("tools/list", () => ({ tools: catalog }));
+      mcp.server.setRequestHandler("tools/call", async (call) => {
+        const meta = metadata(origin);
+        const selected = joinDefinitions.find((entry) => entry.name === call.params.name);
+        if (selected === undefined)
+          throw new ProtocolError(
+            ProtocolErrorCode.InvalidParams,
+            `Unknown tool. /mcp/join offers ${AI.redeemToolName} and ${AI.checkToolName}.`,
+          );
+        const input = call.params.arguments ?? {};
+        const decoded = Schema.decodeUnknownResult(AI.JoinCommand)(
+          { tool: selected.name, input },
+          { errors: "all" },
+        );
+        let raw: A.UncheckedReply;
+        if (Result.isFailure(decoded))
+          raw = {
+            error: {
+              code: "invalid_input",
+              message: ToolInput.describe(
+                selected.name,
+                decoded.failure.issue,
+                Result.getOrElse(decodeArguments(input), () => ({})),
+                selected.published,
+              ),
+            },
+            meta,
+          };
+        else {
+          try {
+            raw = await answer(decoded.success, meta);
+          } catch (cause) {
+            console.error("TalkTo MCP join failed", {
+              requestId: meta.requestId,
+              tool: selected.name,
+              ...describeFailure(cause),
+            });
+            raw = {
+              error: {
+                code: "internal_error",
+                message: "An internal error occurred. Use the request ID for diagnosis.",
+              },
+              meta,
+            };
+          }
+        }
+        const checked = Schema.decodeUnknownResult(selected.replySchema)(raw);
+        const reply: A.Reply = Result.isSuccess(checked)
+          ? checked.success
+          : {
+              error: {
+                code: "internal_error",
+                message: "The join response could not be prepared. Try again.",
+              },
+              meta,
+            };
+        return mcp.server.projectCallToolResult(
+          toolResult(reply),
+          selected.definition.outputSchema,
+        );
+      });
+      return mcp;
+    },
+    { responseMode: "auto", maxSubscriptions: 0, legacy: "stateless" },
+  );
+  try {
+    const response = await handler.fetch(request);
+    const result = new Response(response.body, response);
+    result.headers.set("cache-control", "no-store");
+    result.headers.set("link", `<${origin}/join/agent>; rel="help"`);
     return result;
   } finally {
     await handler.close();

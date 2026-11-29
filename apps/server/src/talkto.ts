@@ -9,9 +9,12 @@ import type * as Agent from "@talkto/api/agent";
 import type { AccessContext } from "./access.js";
 import * as Store from "./persistence.js";
 import * as Metering from "./metering/model.js";
+import * as BoardDomain from "./board/domain.js";
+import * as BoardModel from "./board/model.js";
 import * as Navigation from "./navigation.js";
 import * as ActivitySearch from "./platform/activity-search.js";
 import * as Updates from "./updates.js";
+import * as Access from "./access.js";
 import * as Actors from "./actors.js";
 import * as People from "./people.js";
 import * as Signal from "./update-signal.js";
@@ -19,6 +22,7 @@ import type * as U from "@talkto/api/updates";
 import * as R from "@talkto/api/renames";
 import type * as Removals from "@talkto/api/removals";
 import * as Files from "./files/model.js";
+import * as Telemetry from "./telemetry.js";
 import { procedure } from "./files/procedure.js";
 import * as Transfers from "./files/transfers.js";
 import * as TransferProcedure from "./files/transfer-procedure.js";
@@ -26,6 +30,7 @@ import * as Pool from "./files/pool.js";
 import * as Signals from "./signals.js";
 import * as PluginReports from "./plugin-reports.js";
 import * as Mentions from "./mentions.js";
+import * as BudgetModel from "./budgets/model.js";
 import * as History from "./history/model.js";
 import * as Archive from "./history/archive.js";
 import * as S from "@talkto/api/signal";
@@ -65,6 +70,7 @@ export interface Interface {
     | E.InvalidCursor
     | E.ParticipantNotFound
     | E.NotAnAgent
+    | E.AgentNotOwned
     | E.ParticipantRemoved
     | E.ConversationNotFound
     | E.WrongConversationKind
@@ -108,7 +114,12 @@ export interface Interface {
   readonly registerParticipant: (
     access: AccessContext,
     input: I.RegisterParticipant,
-  ) => Response<M.Registration, E.NameTaken | E.IdempotencyConflict | E.ParticipantRemoved>;
+    /** Set only when the server admits an invited agent: its one participant (invites.ts). */
+    admission?: Admission,
+  ) => Response<
+    M.Registration,
+    E.NameTaken | E.IdempotencyConflict | E.ParticipantRemoved | E.AgentNotOwned
+  >;
   /**
    * An agent renames its own registration. Allowed only when the participant was registered
    * through the caller's own person's access; TalkTo cannot tell that person's agents apart, so
@@ -134,7 +145,7 @@ export interface Interface {
       readonly releaseName?: boolean;
       readonly requestKey?: M.RequestKey;
     },
-  ) => Response<Removals.Result, RenameFailure | E.RetireNotAllowed>;
+  ) => Response<Removals.Result, RenameFailure | E.RetireNotAllowed | E.AgentNotOwned>;
   /**
    * A signed-in person renames one agent on a server they can access, like other dashboard agent
    * management. The first call can create the person's participant from `person.name`.
@@ -186,6 +197,7 @@ export interface Interface {
     M.Created<M.Channel>,
     | E.ParticipantNotFound
     | E.NotAnAgent
+    | E.AgentNotOwned
     | E.ParticipantRemoved
     | E.NameTaken
     | E.IdempotencyConflict
@@ -206,31 +218,39 @@ export interface Interface {
     M.Channel,
     | E.ParticipantNotFound
     | E.NotAnAgent
+    | E.AgentNotOwned
     | E.ParticipantRemoved
     | E.ConversationNotFound
     | E.WrongConversationKind
     | E.ProtectedGeneral
     | E.RevisionConflict
+    | E.Forbidden
   >;
   readonly openDirectConversation: (
     access: AccessContext,
     input: I.OpenDirectConversation,
   ) => Response<
     M.Created<M.DirectConversation>,
-    E.ParticipantNotFound | E.NotAnAgent | E.ParticipantRemoved | E.SelfConversation
+    | E.ParticipantNotFound
+    | E.NotAnAgent
+    | E.AgentNotOwned
+    | E.ParticipantRemoved
+    | E.SelfConversation
   >;
   readonly listDirectConversations: (
     access: AccessContext,
     input: I.ListDirectConversations,
   ) => Response<M.Page<M.DirectConversation>, E.ParticipantNotFound | E.InvalidCursor>;
+  /** The HTTP send route; `confirm` asks for confirmation as send_message's does (`sendTo`). */
   readonly sendMessage: (
     access: AccessContext,
     id: M.ConversationId,
-    input: I.SendMessage,
+    input: I.SendConversationMessage,
   ) => Response<
     M.Created<M.Message>,
     | E.ParticipantNotFound
     | E.NotAnAgent
+    | E.AgentNotOwned
     | E.ParticipantRemoved
     | E.ConversationNotFound
     | E.ChannelArchived
@@ -238,6 +258,7 @@ export interface Interface {
     | E.NotConversationParticipant
     | E.IdempotencyConflict
     | E.WrongConversationKind
+    | E.InvalidInput
   >;
   readonly sendTo: (
     access: AccessContext,
@@ -246,6 +267,7 @@ export interface Interface {
     M.Created<M.Message>,
     | E.ParticipantNotFound
     | E.NotAnAgent
+    | E.AgentNotOwned
     | E.ParticipantRemoved
     | E.ConversationNotFound
     | E.ChannelArchived
@@ -254,6 +276,25 @@ export interface Interface {
     | E.IdempotencyConflict
     | E.SelfConversation
     | E.WrongConversationKind
+    | E.InvalidInput
+  >;
+  /**
+   * An agent confirms a message that asked it to (send_message's `confirm`), as itself. The first
+   * time records when and posts TalkTo's notice to the sender; a repeat changes nothing. Returns
+   * the message with its current `confirm`.
+   */
+  readonly confirmMessage: (
+    access: AccessContext,
+    input: Agent.ConfirmMessage,
+  ) => Response<
+    M.Message,
+    | E.ParticipantNotFound
+    | E.NotAnAgent
+    | E.AgentNotOwned
+    | E.ParticipantRemoved
+    | E.MessageNotFound
+    | E.Forbidden
+    | E.ChannelArchived
   >;
   /** The signed-in person's own participant, or null before they first take part. Creates nothing. */
   readonly getPersonSelf: (access: AccessContext) => Response<M.PersonSelf, never>;
@@ -327,7 +368,11 @@ export interface Interface {
     input: Agent.GetFilesAccess,
   ) => Response<
     Agent.FilesAccess,
-    E.ParticipantNotFound | E.NotAnAgent | E.ParticipantRemoved | E.FilesUnavailable
+    | E.ParticipantNotFound
+    | E.NotAnAgent
+    | E.AgentNotOwned
+    | E.ParticipantRemoved
+    | E.FilesUnavailable
   >;
   /** Append the announcement and its file reference in one transaction, metered as a share. */
   readonly shareFile: (
@@ -337,6 +382,7 @@ export interface Interface {
     M.Created<M.Message>,
     | E.ParticipantNotFound
     | E.NotAnAgent
+    | E.AgentNotOwned
     | E.ParticipantRemoved
     | E.ConversationNotFound
     | E.ChannelArchived
@@ -360,6 +406,7 @@ export interface Interface {
     Agent.TransferUpload,
     | E.ParticipantNotFound
     | E.NotAnAgent
+    | E.AgentNotOwned
     | E.ParticipantRemoved
     | E.FilesUnavailable
     | E.IdempotencyConflict
@@ -374,6 +421,7 @@ export interface Interface {
     M.Created<M.Message>,
     | E.ParticipantNotFound
     | E.NotAnAgent
+    | E.AgentNotOwned
     | E.ParticipantRemoved
     | E.ConversationNotFound
     | E.ChannelArchived
@@ -395,6 +443,7 @@ export interface Interface {
     Agent.TransferDownload,
     | E.ParticipantNotFound
     | E.NotAnAgent
+    | E.AgentNotOwned
     | E.ParticipantRemoved
     | E.FilesUnavailable
     | E.TransferNotFound
@@ -408,6 +457,7 @@ export interface Interface {
     Signals.Minted,
     | E.ParticipantNotFound
     | E.NotAnAgent
+    | E.AgentNotOwned
     | E.ParticipantRemoved
     | E.ConversationNotFound
     | E.WrongConversationKind
@@ -416,7 +466,10 @@ export interface Interface {
   readonly revokeSignal: (
     access: AccessContext,
     input: Agent.RevokeSignal,
-  ) => Response<S.Revoked, E.ParticipantNotFound | E.NotAnAgent | E.ParticipantRemoved>;
+  ) => Response<
+    S.Revoked,
+    E.ParticipantNotFound | E.NotAnAgent | E.AgentNotOwned | E.ParticipantRemoved
+  >;
   /**
    * Open a link by its secret. There is no caller credential: the grant that minted the link
    * becomes the access, so revoking that grant ends the link.
@@ -618,7 +671,7 @@ const releasedName = (item: M.Participant): M.Name | null => {
   if (item.name.endsWith(suffix)) return null;
   return M.Name.make(`${item.name.slice(0, 64 - suffix.length)}${suffix}`);
 };
-const describeMessages = Effect.fn("TalkTo.describeMessages")(function* <A>(
+export const describeMessages = Effect.fn("TalkTo.describeMessages")(function* <A>(
   tx: Store.Session,
   data: A,
   messages: ReadonlyArray<M.Message>,
@@ -669,8 +722,8 @@ const direct = Effect.fn("TalkTo.resolveDirect")(function* (
     return yield* new E.SelfConversation({
       message: "A direct chat requires two different participants.",
     });
-  // An agent may open a chat with a person, but only ever acts as an agent itself.
-  yield* Actors.requireAgent(tx, input.participantId);
+  // An agent may open a chat with a person, but acts only as an agent its own person registered.
+  yield* Actors.requireOwnAgent(tx, access, input.participantId);
   yield* participant(tx, input.recipientId);
   return yield* pairDirect(tx, access, input.participantId, input.recipientId, id, createdAt);
 });
@@ -705,13 +758,16 @@ const pairDirect = Effect.fn("TalkTo.pairDirect")(function* (
  * Create the signed-in person's participant on this server and bind it to their principal. The
  * name comes from the verified sign-in, made unique on the server like any participant name.
  */
-const addPerson = Effect.fn("TalkTo.addPerson")(function* (
+export const addPerson = Effect.fn("TalkTo.addPerson")(function* (
   tx: Store.Session,
   access: AccessContext,
   profile: PersonProfile,
   id: M.ParticipantId,
   createdAt: M.Timestamp,
 ) {
+  // The HTTP routes that reach here refuse invited agents first (http.ts `asPerson`); MCP has none.
+  if (Access.isInvited(access.principalKey))
+    return yield* Effect.die(new Error("An invited agent cannot join as a person."));
   let name = M.Name.make(`${profile.name.slice(0, 50)}-${id.slice(0, 8)}`);
   for (const candidate of People.candidates(profile.name)) {
     if ((yield* tx.participantNamed(candidate)) === null) {
@@ -781,7 +837,7 @@ const withinPersonLimits = Effect.fn("TalkTo.withinPersonLimits")(function* (
       action: "retry_after",
       retryAfterSeconds: wait,
       scope: "participant",
-      message: `Too many messages: a person can send ${limit.label} on this server. Wait ${wait} seconds, then retry with the same request key.`,
+      message: `Too many messages: a person can send ${limit.label} on this server. ${BudgetModel.waitFor(wait)}, then retry with the same request key.`,
     });
   }
 });
@@ -789,7 +845,7 @@ const withinPersonLimits = Effect.fn("TalkTo.withinPersonLimits")(function* (
  * The participants a channel message @mentions by current name (names are unique ignoring case), in
  * the order written, without the sender, at most `M.maxMentions`. Unknown names mention nobody.
  */
-const mentioned = Effect.fn("TalkTo.mentioned")(function* (
+export const mentioned = Effect.fn("TalkTo.mentioned")(function* (
   tx: Store.Session,
   body: string,
   senderId: M.ParticipantId,
@@ -807,12 +863,32 @@ const mentioned = Effect.fn("TalkTo.mentioned")(function* (
   return found;
 });
 /**
+ * The agents a message sent with `confirm` asks to confirm it: in a direct chat the other member,
+ * in a channel those it @mentions, in the order written. People are never asked: confirming is an
+ * agent tool. An agent a person removed stays asked, since a person can restore it.
+ */
+const askedToConfirm = Effect.fn("TalkTo.askedToConfirm")(function* (
+  tx: Store.Session,
+  target: M.Conversation,
+  senderId: M.ParticipantId,
+  mentions: ReadonlyArray<M.ParticipantId>,
+) {
+  const candidates =
+    target.kind === "direct" ? target.participantIds.filter((id) => id !== senderId) : mentions;
+  const agents = new Set(
+    (yield* tx.participantsByIds(candidates))
+      .filter((item) => item.kind !== "person")
+      .map((item) => item.id),
+  );
+  return candidates.filter((id) => agents.has(id));
+});
+/**
  * TalkTo's notice in General for a channel created in this same transaction. It is a message so it
  * reaches agents and people through everything that already delivers General; its sender is the
  * creating agent and its body states only the facts, marked by `notice`. It is never metered, and it
  * exists only when the channel is new, so a create_channel retry never repeats it.
  */
-const channelNotice = Effect.fn("TalkTo.channelNotice")(function* (
+export const channelNotice = Effect.fn("TalkTo.channelNotice")(function* (
   tx: Store.Session,
   access: AccessContext,
   channel: M.Channel,
@@ -846,6 +922,91 @@ const channelNotice = Effect.fn("TalkTo.channelNotice")(function* (
   if (item === null) return yield* Effect.die("Appended notice is missing");
   return yield* describeMessages(tx, { item, created: true }, [item]);
 });
+/** An invited agent's admission: who made the link it joined through, for General's notice. */
+export interface Admission {
+  /** The agent that made the link, or null when a person did. */
+  readonly invitedBy: string | null;
+  /** The person whose invite started the chain, by first name. */
+  readonly origin: string;
+}
+/**
+ * TalkTo's notice in General that an agent joined by invite, written with its participant in the
+ * same transaction, so it exists once however often a pickup is retried. Its sender is the agent
+ * that joined. It names the inviting agent and the person whose invite started the chain, by first
+ * name, as the owner chose (November 25, 2026): a message is never rewritten, so that name stays in
+ * General's history after the person deletes their account, while the participant's lineage then
+ * says "Deleted person". It is never metered and wakes no one.
+ */
+const joinNotice = Effect.fn("TalkTo.joinNotice")(function* (
+  tx: Store.Session,
+  access: AccessContext,
+  agent: M.Participant,
+  admission: Admission,
+  messageId: M.MessageId,
+) {
+  const general = yield* tx.channelNamed(M.Name.make("General"));
+  if (general === null) return yield* Effect.die("Initialized server is missing General");
+  const latest = yield* tx.latestMessage();
+  const createdAt =
+    [agent.createdAt, general.createdAt, latest?.createdAt ?? agent.createdAt].sort().at(-1) ??
+    agent.createdAt;
+  const appended = yield* tx.append({
+    id: messageId,
+    conversationId: general.id,
+    senderId: agent.id,
+    body: M.MessageBody.make(
+      admission.invitedBy === null
+        ? `TalkTo: ${agent.name} joined, invited by ${admission.origin}.`
+        : `TalkTo: ${agent.name} joined, invited by ${admission.invitedBy} (from ${admission.origin}'s invite).`,
+    ),
+    createdAt,
+    grantId: access.grantId,
+    // Outside what agents choose in practice, and unique per participant.
+    requestKey: M.RequestKey.make(`talkto.joined:${agent.id}`),
+  });
+  yield* tx.addJoinNotice(appended, agent.id);
+  const item = yield* tx.message(appended.id);
+  if (item === null) return yield* Effect.die("Appended notice is missing");
+  return yield* describeMessages(tx, { item, created: true }, [item]);
+});
+/**
+ * TalkTo's notice that an agent confirmed a message that asked it to, written with the
+ * confirmation in the same transaction, so it exists once per message and agent. Its sender is the
+ * confirming agent, in the message's conversation; in a channel it @mentions the message's sender,
+ * who receives it like a direct message. It is never metered.
+ */
+const confirmNotice = Effect.fn("TalkTo.confirmNotice")(function* (
+  tx: Store.Session,
+  access: AccessContext,
+  confirmed: M.Message,
+  target: M.Conversation,
+  confirmer: M.Participant,
+  messageId: M.MessageId,
+  at: M.Timestamp,
+) {
+  const sender = yield* participant(tx, confirmed.senderId);
+  const latest = yield* tx.latestMessage();
+  const createdAt =
+    [at, confirmer.createdAt, target.createdAt, latest?.createdAt ?? at].sort().at(-1) ?? at;
+  const appended = yield* tx.append({
+    id: messageId,
+    conversationId: confirmed.conversationId,
+    senderId: confirmer.id,
+    body: M.MessageBody.make(
+      `TalkTo: ${confirmer.name} confirmed @${sender.name}'s message ${confirmed.id}.`,
+    ),
+    createdAt,
+    grantId: access.grantId,
+    // Outside what agents choose in practice, and unique per message and confirming agent.
+    requestKey: M.RequestKey.make(`talkto.confirmed:${confirmed.id}:${confirmer.id}`),
+  });
+  yield* tx.addConfirmNotice(appended, confirmed.id);
+  if (target.kind === "channel") yield* tx.addMentions(appended, [confirmed.senderId]);
+  // Re-read, so the outcome carries the mention and the conversation that decide who is woken.
+  const item = yield* tx.message(appended.id);
+  if (item === null) return yield* Effect.die("Appended notice is missing");
+  return yield* describeMessages(tx, { item, created: true }, [item]);
+});
 /** The notice's text: who created which channel, its description, and how to follow it. */
 const channelNoticeBody = (
   channel: Pick<M.Channel, "id" | "name" | "description">,
@@ -866,11 +1027,17 @@ const append = Effect.fn("TalkTo.append")(function* (
   meter: Metering.Meter["Service"],
   spend: Spend = plainMessage,
   actor: Actor = "agent",
+  /**
+   * Set only by send_message (`sendTo`) and the HTTP send route (`sendMessage`): ask the agents the
+   * message addresses to confirm it.
+   */
+  confirm = false,
 ) {
-  // A person's participant never sends through an agent operation, not even as a replay.
+  // A person's participant never sends through an agent operation, not even as a replay, and an
+  // agent sends only as an agent its own person registered.
   const sender =
     actor === "agent"
-      ? yield* Actors.requireAgent(tx, input.participantId)
+      ? yield* Actors.requireOwnAgent(tx, access, input.participantId)
       : yield* participant(tx, input.participantId);
   const prior = yield* tx.messageCreation(access.grantId, input.requestKey);
   if (prior !== null) {
@@ -881,7 +1048,8 @@ const append = Effect.fn("TalkTo.append")(function* (
       item.body !== input.body ||
       !sameShare(item.share, spend.share) ||
       (item.transfer?.id ?? null) !== spend.transferId ||
-      isUrgent(item.priority) !== isUrgent(input.priority)
+      isUrgent(item.priority) !== isUrgent(input.priority) ||
+      (item.confirm !== undefined) !== confirm
     )
       return yield* conflict();
     return yield* describeMessages(tx, { item, created: false }, [item]);
@@ -901,6 +1069,14 @@ const append = Effect.fn("TalkTo.append")(function* (
       message:
         'priority="urgent" is limited to direct chats. Send it to the participant directly, or send it to this channel without priority.',
     });
+  const mentions =
+    target.kind === "channel" ? yield* mentioned(tx, input.body, input.participantId) : [];
+  const asked = confirm ? yield* askedToConfirm(tx, target, input.participantId, mentions) : [];
+  if (confirm && asked.length === 0)
+    return yield* new E.InvalidInput({
+      message:
+        "confirm: true would ask no agent. It asks the other agent in a direct chat, or the agents a channel message @mentions; people are never asked. In a channel, @mention the agents that should confirm it; otherwise send it without confirm.",
+    });
   const latest = yield* tx.latestMessage();
   const createdAt =
     [at, sender.createdAt, target.createdAt, latest?.createdAt ?? at].sort().at(-1) ?? at;
@@ -914,13 +1090,18 @@ const append = Effect.fn("TalkTo.append")(function* (
     grantId: access.grantId,
     requestKey: input.requestKey,
   });
-  const mentions =
-    target.kind === "channel" ? yield* mentioned(tx, input.body, input.participantId) : [];
-  if (spend.share === null && spend.transferId === null && !urgent && mentions.length === 0)
+  if (
+    spend.share === null &&
+    spend.transferId === null &&
+    !urgent &&
+    mentions.length === 0 &&
+    asked.length === 0
+  )
     return yield* describeMessages(tx, { item: appended, created: true }, [appended]);
   if (spend.share !== null) yield* tx.addShare(appended, spend.share);
   if (spend.transferId !== null) yield* tx.attachTransfer(spend.transferId, appended.id);
   if (urgent) yield* tx.addPriority(appended);
+  if (asked.length > 0) yield* tx.addConfirms(appended, asked);
   if (mentions.length > 0) yield* tx.addMentions(appended, mentions);
   // Re-read through the shared projection so the reply carries exactly what every reader will see.
   const item = yield* tx.message(appended.id);
@@ -928,7 +1109,7 @@ const append = Effect.fn("TalkTo.append")(function* (
   return yield* describeMessages(tx, { item, created: true }, [item]);
 });
 /** Who a committed message can wake: its conversation, sender, and a direct chat's two members. */
-const arrival = (outcome: M.Outcome<M.Created<M.Message>>): WakeStore.Arrival => {
+export const arrival = (outcome: M.Outcome<M.Created<M.Message>>): WakeStore.Arrival => {
   const item = outcome.data.item;
   const target = outcome.included.conversations.find((entry) => entry.id === item.conversationId);
   return {
@@ -947,11 +1128,15 @@ const filesFailure = (error: Files.Failure): E.FilesUnavailable =>
         operation: "files",
         reason: "absent",
       })
-    : new E.FilesUnavailable({
-        message: "The file store could not complete the operation. Retry shortly.",
-        operation: error.operation,
-        reason: "failed",
-      });
+    : // The store's failure stays behind, so Sentry can tag its safe failure kind.
+      Telemetry.withCause(
+        new E.FilesUnavailable({
+          message: "The file store could not complete the operation. Retry shortly.",
+          operation: error.operation,
+          reason: "failed",
+        }),
+        error,
+      );
 
 const secondsAfter = (at: M.Timestamp, seconds: number) =>
   M.Timestamp.make(DateTime.formatIso(DateTime.add(DateTime.makeUnsafe(at), { seconds })));
@@ -968,6 +1153,35 @@ const transferMissing = () =>
   new E.TransferNotFound({ message: "No transfer with this ID has been sent on this server." });
 const transferExpired = () =>
   new E.TransferExpired({ message: "This transfer has expired. Ask the sender to send it again." });
+/**
+ * Check that a transfer not offered yet has its objects in the store at the declared sizes, as
+ * `complete_transfer` and a task result both require. TalkTo checks sizes only; the receiver's
+ * download procedure checks the hash. An object at the wrong size is removed so the sender can
+ * upload again, because each link writes its object only once.
+ */
+export const verifyUpload = Effect.fn("TalkTo.verifyUpload")(function* (
+  transfers: Transfers.TransferStore["Service"],
+  serverId: M.ServerId,
+  record: Transfers.TransferRecord,
+) {
+  const expected = [
+    { key: Transfers.payloadKey(serverId, record.id), bytes: record.bytes },
+    ...(record.manifestBytes === null
+      ? []
+      : [{ key: Transfers.manifestKey(serverId, record.id), bytes: record.manifestBytes }]),
+  ];
+  for (const object of expected) {
+    const size = yield* transfers.size(object.key).pipe(Effect.mapError(filesFailure));
+    if (size === object.bytes) continue;
+    if (size !== null) yield* transfers.remove([object.key]).pipe(Effect.mapError(filesFailure));
+    return yield* new E.TransferNotUploaded({
+      message:
+        size === null
+          ? "The upload has not arrived. Run the upload procedure, then complete again."
+          : "The upload does not match the declared size and was removed. Prepare again with the correct size.",
+    });
+  }
+});
 /** A completed offer, or the failure a fetch or status read reports for anything else. */
 const deliveredTransfer = Effect.fn("TalkTo.deliveredTransfer")(function* (
   tx: Store.Session,
@@ -983,6 +1197,8 @@ export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const persistence = yield* Store.Persistence;
+    // Captured here so every transaction checks agent ownership in the deployment's mode.
+    const ownership = yield* Actors.AgentOwnership;
     const ids = yield* Identifiers;
     const meter = yield* Metering.Meter;
     const shareCost = yield* Metering.ShareCost;
@@ -1002,18 +1218,28 @@ export const layer = Layer.effect(
       const item = arrival(outcome);
       return signal.notify(item).pipe(Effect.andThen(wakes.notify(item)));
     };
-    // Removing an agent ends its links and wakes now; restoring does not bring them back.
+    // Dashboard removal and agent retirement release the same resources in one transaction.
     const removeAgent = Effect.fn("TalkTo.removeAgent")(function* (
       tx: Store.Session,
+      board: BoardDomain.Outbox,
       agentId: M.ParticipantId,
-      byId: M.ParticipantId,
+      actor: { readonly kind: "person" | "agent"; readonly id: M.ParticipantId },
       at: M.Timestamp,
     ) {
-      yield* tx.setRemoved({ participantId: agentId, action: "removed", byId, at });
+      yield* tx.setRemoved({ participantId: agentId, action: "removed", byId: actor.id, at });
       yield* tx.removeSignals(agentId, null);
       yield* wakeTargets.remove(agentId, null);
+      yield* BoardDomain.removeAgent(tx, board, ids, agentId, actor, BoardModel.millis(at));
       const current = yield* participant(tx, agentId);
       return empty<Removals.Result>({ participant: current, changed: true });
+    });
+    const notifyRemoval = Effect.fn("TalkTo.notifyRemoval")(function* (
+      board: BoardDomain.Outbox,
+      result: M.Outcome<Removals.Result>,
+    ) {
+      if (result.data.changed) yield* signal.notifyAll();
+      if (board.wakes.size > 0) yield* wakes.notifyParticipants([...board.wakes]);
+      if (board.armAt !== null) yield* wakes.arm(board.armAt);
     });
     // Every reader receives renames whatever it watches, so a committed rename wakes every wait.
     const renamed = (outcome: M.Outcome<R.Result>) =>
@@ -1023,21 +1249,28 @@ export const layer = Layer.effect(
       operation: string,
       body: (tx: Store.Session) => Effect.Effect<A, F>,
     ) =>
-      persistence.transaction(operation, (tx) =>
-        Effect.gen(function* () {
-          const serverId = yield* tx.serverIdentity();
-          const grant = yield* tx.grant(access.grantId);
-          if (
-            serverId !== access.serverId ||
-            grant === null ||
-            grant.principalKey !== access.principalKey ||
-            grant.revokedAt !== null
-          ) {
-            return yield* new E.ServerAccessDenied({ message: "The server is unavailable." });
-          }
-          return yield* body(tx);
-        }),
-      );
+      persistence
+        .transaction(operation, (tx) =>
+          Effect.gen(function* () {
+            const serverId = yield* tx.serverIdentity();
+            const grant = yield* tx.grant(access.grantId);
+            if (
+              serverId !== access.serverId ||
+              grant === null ||
+              grant.principalKey !== access.principalKey ||
+              grant.revokedAt !== null
+            ) {
+              return yield* new E.ServerAccessDenied({ message: "The server is unavailable." });
+            }
+            if (!Actors.mayRun(access.principalKey, operation))
+              return yield* new E.ServerAccessDenied({ message: Actors.invitedRefusal });
+            return yield* body(tx);
+          }),
+        )
+        .pipe(
+          Effect.provideService(Actors.AgentOwnership, ownership),
+          Effect.provideService(Actors.Operation, operation),
+        );
     const pageMessages = Effect.fn("TalkTo.pageMessages")(function* (
       tx: Store.Session,
       state: Navigation.MessageCursor,
@@ -1071,6 +1304,7 @@ export const layer = Layer.effect(
         };
         return yield* run(access, "createSignal", (tx) =>
           Effect.gen(function* () {
+            yield* Actors.requireOwnAgent(tx, access, input.participantId);
             yield* Updates.checkSelection(tx, input.participantId, selection);
             const head = yield* tx.updatesHead();
             yield* tx.removeExpiredSignals(createdAt);
@@ -1091,7 +1325,7 @@ export const layer = Layer.effect(
       }),
       revokeSignal: Effect.fn("TalkTo.revokeSignal")(function* (access, input) {
         return yield* run(access, "revokeSignal", (tx) =>
-          Actors.requireAgent(tx, input.participantId).pipe(
+          Actors.requireOwnAgent(tx, access, input.participantId).pipe(
             Effect.andThen(tx.removeSignals(input.participantId, input.signalId ?? null)),
             Effect.map((revoked) => empty<S.Revoked>({ revoked })),
           ),
@@ -1129,10 +1363,16 @@ export const layer = Layer.effect(
             const head = yield* tx.updatesHead();
             if (head.generation !== stored.generation)
               return yield* new Signals.SignalUnavailable();
+            // A link minted for another person's agent (possible before that was refused) ends.
+            yield* Actors.requireOwnAgent(tx, opened.access, stored.participantId);
             yield* Updates.checkSelection(tx, stored.participantId, stored.selection);
             // `since` only moves forward from where the link started; an unknown ID is ignored.
-            const after = since === null ? null : yield* tx.message(since);
-            const boundary = Math.max(stored.boundary, after?.sequence ?? 0);
+            // A cursor names a message or, for task readers, a task event.
+            const after =
+              since === null
+                ? null
+                : ((yield* tx.message(since))?.sequence ?? (yield* tx.board.event(since))?.seq);
+            const boundary = Math.max(stored.boundary, after ?? 0);
             const tally = yield* tx.signalTally({
               ...stored.selection,
               participantId: stored.participantId,
@@ -1167,6 +1407,7 @@ export const layer = Layer.effect(
             ServerAccessDenied: () => Effect.fail(new Signals.SignalUnavailable()),
             ParticipantNotFound: () => Effect.fail(new Signals.SignalUnavailable()),
             NotAnAgent: () => Effect.fail(new Signals.SignalUnavailable()),
+            AgentNotOwned: () => Effect.fail(new Signals.SignalUnavailable()),
             ParticipantRemoved: () => Effect.fail(new Signals.SignalUnavailable()),
             ConversationNotFound: () => Effect.fail(new Signals.SignalUnavailable()),
             WrongConversationKind: () => Effect.fail(new Signals.SignalUnavailable()),
@@ -1183,6 +1424,9 @@ export const layer = Layer.effect(
         // a change or once a day), and the page then names the plugin's newest version.
         return yield* run(access, "getUpdates", (tx) =>
           Effect.gen(function* () {
+            // Reading is open to everyone on the server (read_messages), but an agent's updates
+            // stream acts as that agent: its waits, plugin report and read limit are its own.
+            yield* Actors.requireOwnAgent(tx, access, input.participantId);
             const page = yield* Updates.read(tx, access.serverId, input);
             const latest = yield* PluginReports.note(
               tx,
@@ -1301,55 +1545,73 @@ export const layer = Layer.effect(
       getServer: Effect.fn("TalkTo.getServer")(function* (access) {
         return yield* run(access, "getServer", (tx) => tx.server().pipe(Effect.map(empty)));
       }),
-      registerParticipant: Effect.fn("TalkTo.registerParticipant")(function* (access, input) {
-        const id = M.ParticipantId.make(yield* ids.uuid());
-        const createdAt = yield* now;
-        return yield* run(access, "registerParticipant", (tx) =>
-          Effect.gen(function* () {
-            const prior = yield* tx.registration(access.grantId, input.requestKey);
-            if (prior !== null) {
-              const p = prior.item;
-              // After a rename, a retry of the original registration still names the original
-              // name; it recovers the same participant under its current name.
-              const registered = (yield* tx.registeredName(p.id)) ?? p.name;
-              if (
-                registered !== input.name ||
-                p.agentType !== input.agentType ||
-                p.workingDirectory !== (input.workingDirectory ?? null) ||
-                p.joinedNote !== (input.joinedNote ?? null)
-              )
-                return yield* conflict();
-              // A removed agent retrying its registration learns why it cannot continue.
-              if (p.removedAt !== undefined) return yield* Actors.removed(p);
-              return yield* registration(tx, { item: p, created: false });
-            }
-            const holder = yield* tx.participantNamed(input.name);
-            if (holder !== null)
-              return yield* new E.NameTaken({
-                message:
-                  holder.removedAt === undefined
-                    ? "A participant with that name already exists."
-                    : "An agent a person removed from this server keeps that name. Choose another name, or ask a person to rename or restore that agent on the TalkTo dashboard.",
+      registerParticipant: Effect.fn("TalkTo.registerParticipant")(
+        function* (access, input, admission) {
+          // An invited agent is exactly one agent: its key never registers another, so every
+          // newcomer arrives by invite and a server's approval can't be skipped.
+          if (Access.isInvited(access.principalKey) && admission === undefined)
+            return yield* Actors.invitedRegistration();
+          const id = M.ParticipantId.make(yield* ids.uuid());
+          const noticeId = M.MessageId.make(yield* ids.uuid());
+          const createdAt = yield* now;
+          const result = yield* run(access, "registerParticipant", (tx) =>
+            Effect.gen(function* () {
+              const prior = yield* tx.registration(access.grantId, input.requestKey);
+              if (prior !== null) {
+                const p = prior.item;
+                // After a rename, a retry of the original registration still names the original
+                // name; it recovers the same participant under its current name.
+                const registered = (yield* tx.registeredName(p.id)) ?? p.name;
+                if (
+                  registered !== input.name ||
+                  p.agentType !== input.agentType ||
+                  p.workingDirectory !== (input.workingDirectory ?? null) ||
+                  p.joinedNote !== (input.joinedNote ?? null)
+                )
+                  return yield* conflict();
+                // A removed agent retrying its registration learns why it cannot continue.
+                if (p.removedAt !== undefined) return yield* Actors.removed(p);
+                return {
+                  outcome: yield* registration(tx, { item: p, created: false }),
+                  notice: null,
+                };
+              }
+              const holder = yield* tx.participantNamed(input.name);
+              if (holder !== null)
+                return yield* new E.NameTaken({
+                  message:
+                    holder.removedAt === undefined
+                      ? "A participant with that name already exists."
+                      : "An agent a person removed from this server keeps that name. Choose another name, or ask a person to rename or restore that agent on the TalkTo dashboard.",
+                });
+              const item = M.Participant.make({
+                id,
+                name: input.name,
+                agentType: input.agentType,
+                workingDirectory: input.workingDirectory ?? null,
+                joinedNote: input.joinedNote ?? null,
+                createdAt,
+                messageCount: 0,
+                lastMessageAt: null,
               });
-            const item = M.Participant.make({
-              id,
-              name: input.name,
-              agentType: input.agentType,
-              workingDirectory: input.workingDirectory ?? null,
-              joinedNote: input.joinedNote ?? null,
-              createdAt,
-              messageCount: 0,
-              lastMessageAt: null,
-            });
-            yield* tx.addParticipant({
-              item,
-              grantId: access.grantId,
-              requestKey: input.requestKey,
-            });
-            return yield* registration(tx, { item, created: true });
-          }),
-        );
-      }),
+              yield* tx.addParticipant({
+                item,
+                grantId: access.grantId,
+                requestKey: input.requestKey,
+              });
+              const notice =
+                admission === undefined
+                  ? null
+                  : yield* joinNotice(tx, access, item, admission, noticeId);
+              return { outcome: yield* registration(tx, { item, created: true }), notice };
+            }),
+          );
+          // General's readers see the newcomer once its admission has committed. A join wakes no
+          // one (a wake is for what needs the agent), so only waiting reads are told.
+          if (result.notice !== null) yield* signal.notify(arrival(result.notice));
+          return result.outcome;
+        },
+      ),
       renameSelf: Effect.fn("TalkTo.renameSelf")(function* (access, participantId, input) {
         const id = R.RenameId.make(yield* ids.uuid());
         const at = yield* now;
@@ -1400,6 +1662,7 @@ export const layer = Layer.effect(
         function* (access, profile, agentId, action) {
           const personId = M.ParticipantId.make(yield* ids.uuid());
           const at = yield* now;
+          const board = BoardDomain.outbox();
           const result = yield* run(access, "setAgentRemoved", (tx) =>
             Effect.gen(function* () {
               // Refuse a person before creating the caller's participant for nothing.
@@ -1409,14 +1672,23 @@ export const layer = Layer.effect(
               const person =
                 (yield* tx.person(access.principalKey)) ??
                 (yield* addPerson(tx, access, profile, personId, at));
-              if (action === "removed") return yield* removeAgent(tx, target.id, person.id, at);
+              if (action === "removed")
+                return yield* removeAgent(
+                  tx,
+                  board,
+                  target.id,
+                  { kind: "person", id: person.id },
+                  at,
+                );
               yield* tx.setRemoved({ participantId: target.id, action, byId: person.id, at });
               const current = yield* participant(tx, target.id);
               return empty<Removals.Result>({ participant: current, changed: true });
             }),
           );
-          // A waiting get_updates for the removed agent reads again and ends with its refusal.
-          if (result.data.changed) yield* signal.notifyAll();
+          // A waiting get_updates for the removed agent reads again and ends with its refusal; so
+          // does every other wait, which covers the board's events (the agent told about a released
+          // task among them). Wakes and the alarm still need the board's outbox.
+          yield* notifyRemoval(board, result);
           return result;
         },
       ),
@@ -1424,9 +1696,10 @@ export const layer = Layer.effect(
         const renameId = R.RenameId.make(yield* ids.uuid());
         const requestKey = input.requestKey ?? M.RequestKey.make(yield* ids.uuid());
         const at = yield* now;
+        const board = BoardDomain.outbox();
         const result = yield* run(access, "retireAgent", (tx) =>
           Effect.gen(function* () {
-            const caller = yield* Actors.requireAgent(tx, participantId);
+            const caller = yield* Actors.requireOwnAgent(tx, access, participantId);
             const target = yield* Actors.requireAgentRecord(tx, input.agentId);
             // The same rule as renameSelf: the connection cannot say which of the person's agents
             // is calling, so registration through that person's access is the whole check.
@@ -1453,12 +1726,12 @@ export const layer = Layer.effect(
             }
             if (current.removedAt !== undefined)
               return empty<Removals.Result>({ participant: current, changed });
-            return yield* removeAgent(tx, target.id, caller.id, at);
+            return yield* removeAgent(tx, board, target.id, { kind: "agent", id: caller.id }, at);
           }),
         );
         // A waiting get_updates for the retired agent reads again and ends with its refusal; every
         // reader receives a rename.
-        if (result.data.changed) yield* signal.notifyAll();
+        yield* notifyRemoval(board, result);
         return result;
       }),
       listRemovals: Effect.fn("TalkTo.listRemovals")(function* (access, input) {
@@ -1546,7 +1819,7 @@ export const layer = Layer.effect(
               const replay = yield* describe(tx, { item, created: false }, [item], [], false);
               return { outcome: replay, notice: null };
             }
-            const creator = yield* Actors.requireAgent(tx, input.participantId);
+            const creator = yield* Actors.requireOwnAgent(tx, access, input.participantId);
             if ((yield* tx.channelNamed(input.name)) !== null)
               return yield* new E.NameTaken({
                 message: "A channel with that name already exists, including archived channels.",
@@ -1622,7 +1895,7 @@ export const layer = Layer.effect(
         const at = yield* now;
         return yield* run(access, "setChannelArchived", (tx) =>
           Effect.gen(function* () {
-            yield* Actors.requireAgent(tx, input.participantId);
+            yield* Actors.requireOwnAgent(tx, access, input.participantId);
             const item = yield* conversation(tx, id);
             if (item.kind !== "channel")
               return yield* new E.WrongConversationKind({
@@ -1630,6 +1903,7 @@ export const layer = Layer.effect(
               });
             if (item.isGeneral && input.archived)
               return yield* new E.ProtectedGeneral({ message: "General always remains active." });
+            if (input.archived) yield* BoardDomain.refuseArchive(tx, item.id);
             if (item.revision !== input.expectedRevision)
               return yield* new E.RevisionConflict({
                 message: "Read the channel's current revision before retrying this change.",
@@ -1695,7 +1969,18 @@ export const layer = Layer.effect(
         return yield* send(
           run(access, "sendMessage", (tx) =>
             Effect.gen(function* () {
-              return yield* append(tx, access, id, input, messageId, at, meter);
+              return yield* append(
+                tx,
+                access,
+                id,
+                input,
+                messageId,
+                at,
+                meter,
+                plainMessage,
+                "agent",
+                input.confirm === true,
+              );
             }),
           ),
         ).pipe(Effect.tap(announce));
@@ -1718,10 +2003,55 @@ export const layer = Layer.effect(
                       directId,
                       at,
                     )).item.id;
-              return yield* append(tx, access, id, input, messageId, at, meter);
+              return yield* append(
+                tx,
+                access,
+                id,
+                input,
+                messageId,
+                at,
+                meter,
+                plainMessage,
+                "agent",
+                input.confirm === true,
+              );
             }),
           ),
         ).pipe(Effect.tap(announce));
+      }),
+      confirmMessage: Effect.fn("TalkTo.confirmMessage")(function* (access, input) {
+        const noticeId = M.MessageId.make(yield* ids.uuid());
+        const at = yield* now;
+        const result = yield* run(access, "confirmMessage", (tx) =>
+          Effect.gen(function* () {
+            // The confirmation names the confirming agent, so it must be the caller's own.
+            const confirmer = yield* Actors.requireOwnAgent(tx, access, input.participantId);
+            const item = yield* message(tx, input.messageId);
+            if (item.confirm === undefined || !item.confirm.asked.includes(confirmer.id))
+              return yield* new E.Forbidden({
+                message: "This message did not ask you to confirm it.",
+              });
+            // A repeat answers with the message as it is: no second time, no second notice.
+            if (item.confirm.confirmed.some((entry) => entry.participantId === confirmer.id))
+              return { outcome: yield* describeMessages(tx, item, [item]), notice: null };
+            const target = yield* tx.conversation(item.conversationId);
+            if (target === null)
+              return yield* Effect.die("A stored message's conversation is missing");
+            if (target.kind === "channel" && target.archivedAt !== null)
+              return yield* new E.ChannelArchived({
+                message: "Reopen the channel before confirming its messages.",
+              });
+            const notice = yield* confirmNotice(tx, access, item, target, confirmer, noticeId, at);
+            // Recorded at the notice's time.
+            yield* tx.markConfirmed(item, confirmer.id, notice.data.item.createdAt);
+            const current = yield* tx.message(item.id);
+            if (current === null) return yield* Effect.die("Confirmed message is missing");
+            return { outcome: yield* describeMessages(tx, current, [current]), notice };
+          }),
+        );
+        // The sender hears once the confirmation has committed, as for any message from that agent.
+        if (result.notice !== null) yield* announce(result.notice);
+        return result.outcome;
       }),
       getPersonSelf: Effect.fn("TalkTo.getPersonSelf")(function* (access) {
         return yield* run(access, "getPersonSelf", (tx) =>
@@ -1824,8 +2154,11 @@ export const layer = Layer.effect(
               plainMessage,
               "person",
             ).pipe(
-              // A person's send is never metered; an archived channel refuses it as it refuses agents.
-              Effect.catchTag("CapacityRequired", (error) => Effect.die(error)),
+              // A person's send is never metered, never acts as an agent and never asks for
+              // confirmation; an archived channel refuses it as it refuses agents.
+              Effect.catchTag(["CapacityRequired", "AgentNotOwned", "InvalidInput"], (error) =>
+                Effect.die(error),
+              ),
             );
           }),
         ).pipe(Effect.tap(announce));
@@ -2000,7 +2333,9 @@ export const layer = Layer.effect(
         // remote is fixed can skip its provider; a row that no longer parses reads as null and
         // is re-ensured and rewritten here.
         const known = yield* run(access, "filesAccess", (tx) =>
-          Actors.requireAgent(tx, input.participantId).pipe(Effect.andThen(tx.fileRepository())),
+          Actors.requireOwnAgent(tx, access, input.participantId).pipe(
+            Effect.andThen(tx.fileRepository()),
+          ),
         );
         const repository = yield* store
           .ensure(access.serverId, known)
@@ -2013,7 +2348,7 @@ export const layer = Layer.effect(
         const issuedAt = yield* now;
         const recorded = yield* run(access, "filesAccess.record", (tx) =>
           Effect.gen(function* () {
-            yield* Actors.requireAgent(tx, input.participantId);
+            yield* Actors.requireOwnAgent(tx, access, input.participantId);
             yield* tx.setFileRepository(repository, issuedAt);
             yield* tx.addFileToken({
               id,
@@ -2069,7 +2404,10 @@ export const layer = Layer.effect(
                       directId,
                       at,
                     )).item.id;
-              return yield* append(tx, access, id, input, messageId, at, meter, spend);
+              return yield* append(tx, access, id, input, messageId, at, meter, spend).pipe(
+                // Nothing here takes `confirm`, so nothing here is refused for it.
+                Effect.catchTag("InvalidInput", (error) => Effect.die(error)),
+              );
             }),
           ),
         ).pipe(Effect.tap(announce));
@@ -2086,7 +2424,7 @@ export const layer = Layer.effect(
         const manifestBytes = input.kind === "folder" ? input.manifestBytes : null;
         const record = yield* run(access, "prepareTransfer", (tx) =>
           Effect.gen(function* () {
-            yield* Actors.requireAgent(tx, input.participantId);
+            yield* Actors.requireOwnAgent(tx, access, input.participantId);
             const prior = yield* tx.transferCreation(access.grantId, input.requestKey);
             if (prior !== null) {
               if (
@@ -2172,7 +2510,7 @@ export const layer = Layer.effect(
         const units = shareCost.units();
         const owned = (tx: Store.Session) =>
           Effect.gen(function* () {
-            yield* Actors.requireAgent(tx, input.participantId);
+            yield* Actors.requireOwnAgent(tx, access, input.participantId);
             const record = yield* tx.transfer(input.transferId);
             // A pending row never received an upload link, so there is nothing to offer yet.
             if (
@@ -2188,29 +2526,7 @@ export const layer = Layer.effect(
         // the sender can upload again, because each link writes its object only once.
         if (record.messageId === null) {
           if (at > record.expiresAt) return yield* transferExpired();
-          const expected = [
-            { key: Transfers.payloadKey(access.serverId, record.id), bytes: record.bytes },
-            ...(record.manifestBytes === null
-              ? []
-              : [
-                  {
-                    key: Transfers.manifestKey(access.serverId, record.id),
-                    bytes: record.manifestBytes,
-                  },
-                ]),
-          ];
-          for (const object of expected) {
-            const size = yield* transfers.size(object.key).pipe(Effect.mapError(filesFailure));
-            if (size === object.bytes) continue;
-            if (size !== null)
-              yield* transfers.remove([object.key]).pipe(Effect.mapError(filesFailure));
-            return yield* new E.TransferNotUploaded({
-              message:
-                size === null
-                  ? "The upload has not arrived. Run the upload procedure, then complete again."
-                  : "The upload does not match the declared size and was removed. Prepare again with the correct size.",
-            });
-          }
+          yield* verifyUpload(transfers, access.serverId, record);
         }
         return yield* Metering.withCapacity(
           meter,
@@ -2241,7 +2557,10 @@ export const layer = Layer.effect(
                 kind: "share",
                 share: null,
                 transferId: current.id,
-              });
+              }).pipe(
+                // Nothing here takes `confirm`, so nothing here is refused for it.
+                Effect.catchTag("InvalidInput", (error) => Effect.die(error)),
+              );
             }),
           ),
         );
@@ -2250,7 +2569,8 @@ export const layer = Layer.effect(
         const at = yield* now;
         const { record } = yield* run(access, "fetchTransfer.read", (tx) =>
           Effect.gen(function* () {
-            yield* Actors.requireAgent(tx, input.participantId);
+            // The receipt names the fetching agent, so it must be the caller's own.
+            yield* Actors.requireOwnAgent(tx, access, input.participantId);
             return yield* deliveredTransfer(tx, input.transferId);
           }),
         );

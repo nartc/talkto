@@ -46,6 +46,8 @@ export const Server = Schema.Struct({
   createdBy: UserId,
   createdAt: M.Timestamp,
   status: Schema.Literals(["provisioning", "ready"]),
+  /** Present and true on a swarm server: one whose task board is switched on. */
+  board: Schema.optionalKey(Schema.Literal(true)),
 });
 /** Parsed directory entry. */
 export interface Server extends Schema.Schema.Type<typeof Server> {}
@@ -77,6 +79,8 @@ export const AccountContext = Schema.Struct({
     createServer: Schema.Boolean,
     manageMembers: Schema.Boolean,
     manageBilling: Schema.Boolean,
+    /** The owner renames the organization, on the website or with an API key. */
+    rename: Schema.Boolean,
   }),
 });
 /** Parsed account context. */
@@ -177,8 +181,53 @@ export interface GrantContext extends Schema.Schema.Type<typeof GrantContext> {}
 export const Create = Schema.Struct({ name: M.ServerName, requestKey: M.RequestKey }).annotate({
   parseOptions: { onExcessProperty: "error" },
 });
+/** Server creation: `board: true` creates a swarm server, with its task board switched on. */
+export const CreateServer = Schema.Struct({
+  name: M.ServerName,
+  requestKey: M.RequestKey,
+  board: Schema.optionalKey(Schema.Boolean),
+}).annotate({ parseOptions: { onExcessProperty: "error" } });
+/** Parsed server creation request. */
+export interface CreateServer extends Schema.Schema.Type<typeof CreateServer> {}
 /** Parsed creation request. */
 export interface Create extends Schema.Schema.Type<typeof Create> {}
+/**
+ * Rename an organization or a server, on the website or with an API key (never an agent's token).
+ * The name follows creation's rules. The request key makes a retry safe: the same key and name return the earlier result unchanged; the
+ * same key with another name is `idempotency_conflict`.
+ */
+export const Rename = Schema.Struct({ name: M.ServerName, requestKey: M.RequestKey }).annotate({
+  parseOptions: { onExcessProperty: "error" },
+});
+/** Parsed rename request. */
+export interface Rename extends Schema.Schema.Type<typeof Rename> {}
+/** The organization after a rename; `changed` is false for a retry or the exact current name. */
+export const RenamedAccount = Schema.Struct({ account: AccountContext, changed: Schema.Boolean });
+/** Parsed organization rename result. */
+export interface RenamedAccount extends Schema.Schema.Type<typeof RenamedAccount> {}
+/** The server after a rename; `changed` is false for a retry or the exact current name. */
+export const RenamedServer = Schema.Struct({ server: ServerContext, changed: Schema.Boolean });
+/** Parsed server rename result. */
+export interface RenamedServer extends Schema.Schema.Type<typeof RenamedServer> {}
+/** Most server renames one listing returns, newest first. */
+export const maxServerRenames = 25;
+/**
+ * One recorded server name change. `renamedBy` is the person's display name, or null when their
+ * profile is gone.
+ */
+export const ServerRename = Schema.Struct({
+  id: Schema.String.check(Schema.isUUID(4)),
+  previousName: M.ServerName,
+  name: M.ServerName,
+  renamedAt: M.Timestamp,
+  renamedBy: Schema.NullOr(Schema.String),
+});
+/** Parsed server rename. */
+export interface ServerRename extends Schema.Schema.Type<typeof ServerRename> {}
+/** A server's recent renames, newest first. */
+export const ServerRenames = Schema.Struct({ items: Schema.Array(ServerRename) });
+/** Parsed server rename listing. */
+export interface ServerRenames extends Schema.Schema.Type<typeof ServerRenames> {}
 /** Exact-name confirmation for irreversible server deletion. */
 export const DeleteServer = Schema.Struct({ confirmation: M.ServerName }).annotate({
   parseOptions: { onExcessProperty: "error" },
@@ -344,6 +393,17 @@ export const Api = HttpApi.make("talkto-platform").add(
         success: response(ServerDetail),
         error: Envelope.failures,
       }),
+      HttpApiEndpoint.post("renameServer", "/v1/accounts/:accountId/servers/:serverId/rename", {
+        params: { accountId: AccountId, serverId: M.ServerId },
+        payload: Rename,
+        success: response(RenamedServer),
+        error: Envelope.failures,
+      }),
+      HttpApiEndpoint.get("serverRenames", "/v1/accounts/:accountId/servers/:serverId/renames", {
+        params: { accountId: AccountId, serverId: M.ServerId },
+        success: response(ServerRenames),
+        error: Envelope.failures,
+      }),
       HttpApiEndpoint.post("deleteServer", "/v1/accounts/:accountId/servers/:serverId/delete", {
         params: { accountId: AccountId, serverId: M.ServerId },
         payload: DeleteServer,
@@ -365,6 +425,11 @@ export const Api = HttpApi.make("talkto-platform").add(
                * invitation's sign-up link.
                */
               signIn: Schema.optionalKey(Schema.Literals(["cloudflare-access", "better-auth"])),
+              /**
+               * Present when this deployment offers task boards (`TALKTO_BOARD=on`): the dashboard
+               * offers "Swarm" when creating a server only then.
+               */
+              boards: Schema.optionalKey(Schema.Literal(true)),
             }),
           }),
         ),
@@ -385,6 +450,12 @@ export const Api = HttpApi.make("talkto-platform").add(
         success: response(AccountContext),
         error: Envelope.failures,
       }),
+      HttpApiEndpoint.post("renameAccount", "/v1/accounts/:accountId/rename", {
+        params: { accountId: AccountId },
+        payload: Rename,
+        success: response(RenamedAccount),
+        error: Envelope.failures,
+      }),
       HttpApiEndpoint.get("listMembers", "/v1/accounts/:accountId/members", {
         params: { accountId: AccountId },
         query: IdentityListing,
@@ -393,7 +464,7 @@ export const Api = HttpApi.make("talkto-platform").add(
       }),
       HttpApiEndpoint.post("createServer", "/v1/accounts/:accountId/servers", {
         params: { accountId: AccountId },
-        payload: Create,
+        payload: CreateServer,
         success: response(Server),
         error: Envelope.failures,
       }),

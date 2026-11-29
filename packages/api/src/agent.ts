@@ -9,6 +9,8 @@ import * as W from "./wake.js";
 import * as R from "./renames.js";
 import * as Removals from "./removals.js";
 import * as F from "./feedback.js";
+import * as T from "./tasks.js";
+import * as AI from "./agent-invites.js";
 
 const strict = { parseOptions: { onExcessProperty: "error" } } as const;
 const server = { serverId: M.ServerId };
@@ -109,12 +111,21 @@ export const Target = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("conversation"), conversationId: M.ConversationId }),
   Schema.Struct({ kind: Schema.Literal("direct"), recipientId: M.ParticipantId }),
 ]).annotate(strict);
-/** Atomically resolve the destination and persist a message. */
+/** Atomically resolve the destination and persist a message; `confirm` asks the agents it addresses to confirm it. */
 export const SendMessage = Schema.Struct({
   ...server,
   ...I.SendMessage.fields,
   target: Target,
+  confirm: Schema.optionalKey(Schema.Boolean),
 }).annotate(strict);
+/** Confirm, as yourself, a message that asked you to; a repeat changes nothing. */
+export const ConfirmMessage = Schema.Struct({
+  ...server,
+  participantId: M.ParticipantId,
+  messageId: M.MessageId,
+}).annotate(strict);
+/** Parsed confirmation. */
+export type ConfirmMessage = typeof ConfirmMessage.Type;
 /** Create a public channel. */
 export const CreateChannel = Schema.Struct({ ...server, ...I.CreateChannel.fields }).annotate(
   strict,
@@ -298,8 +309,8 @@ export const Capability = Schema.Literals(["files", "transfers", "wakes", "wake_
 /** Parsed capability name. */
 export type Capability = typeof Capability.Type;
 /**
- * Stable names, scoped to this MCP server by the client. `send_feedback` is answered by the Worker
- * and is not a server-object `Command`.
+ * Stable names, scoped to this MCP server by the client. `send_feedback` and the invite tools are
+ * answered by the Worker and are not server-object `Command`s.
  */
 export const ToolName = Schema.Literals([
   "get_context",
@@ -309,6 +320,7 @@ export const ToolName = Schema.Literals([
   Removals.toolName,
   "read_messages",
   "send_message",
+  "confirm_message",
   "create_channel",
   "set_channel_archived",
   "get_files_access",
@@ -323,6 +335,15 @@ export const ToolName = Schema.Literals([
   W.revokeToolName,
   W.listToolName,
   F.toolName,
+  T.createToolName,
+  T.claimToolName,
+  T.updateToolName,
+  T.readToolName,
+  T.readMemoryToolName,
+  T.memoryAccessToolName,
+  AI.createToolName,
+  AI.listToolName,
+  AI.revokeToolName,
 ]);
 /** Validated commands shared by the protocol adapter and private server binding. */
 export const Command = Schema.Union([
@@ -333,6 +354,7 @@ export const Command = Schema.Union([
   Schema.Struct({ tool: Schema.Literal(Removals.toolName), input: RetireParticipant }),
   Schema.Struct({ tool: Schema.Literal("read_messages"), input: ReadMessages }),
   Schema.Struct({ tool: Schema.Literal("send_message"), input: SendMessage }),
+  Schema.Struct({ tool: Schema.Literal("confirm_message"), input: ConfirmMessage }),
   Schema.Struct({ tool: Schema.Literal("create_channel"), input: CreateChannel }),
   Schema.Struct({ tool: Schema.Literal("set_channel_archived"), input: SetChannelArchived }),
   Schema.Struct({ tool: Schema.Literal("get_files_access"), input: GetFilesAccess }),
@@ -346,6 +368,12 @@ export const Command = Schema.Union([
   Schema.Struct({ tool: Schema.Literal(S.revokeToolName), input: RevokeSignal }),
   Schema.Struct({ tool: Schema.Literal(W.revokeToolName), input: RevokeWake }),
   Schema.Struct({ tool: Schema.Literal(W.listToolName), input: ListWakes }),
+  Schema.Struct({ tool: Schema.Literal(T.createToolName), input: T.CreateTasks }),
+  Schema.Struct({ tool: Schema.Literal(T.claimToolName), input: T.ClaimTask }),
+  Schema.Struct({ tool: Schema.Literal(T.updateToolName), input: T.UpdateTask }),
+  Schema.Struct({ tool: Schema.Literal(T.readToolName), input: T.ReadTasks }),
+  Schema.Struct({ tool: Schema.Literal(T.readMemoryToolName), input: T.ReadMemory }),
+  Schema.Struct({ tool: Schema.Literal(T.memoryAccessToolName), input: T.GetMemoryAccess }),
 ]).annotate(strict);
 /** Decoded application command; never contains credentials or a grant ID. */
 export type Command = typeof Command.Type;
@@ -371,6 +399,11 @@ export const Context = Schema.Struct({
   directChats: Schema.NullOr(M.page(M.DirectConversation)),
   general: Schema.Struct({ conversation: M.Channel, ...M.page(M.Message).fields }),
   capabilities: Schema.Array(Capability),
+  /**
+   * Present only on a server whose task board was ever switched on (a swarm server): whether it
+   * is on, its channel, counts per state, and the tasks you hold or are assigned (`yours`).
+   */
+  board: Schema.optionalKey(T.ContextBoard),
 });
 /** Parsed server overview. */
 export type Context = typeof Context.Type;
@@ -421,6 +454,7 @@ const standardReply = reply(
     Removals.Result,
     ReadData,
     M.created(M.Message),
+    M.Message,
     M.created(M.Channel),
     M.Channel,
     FilesAccess,
@@ -433,6 +467,16 @@ const standardReply = reply(
     W.List,
     W.Revoked,
     F.SentFeedback,
+    T.CreatedTasks,
+    T.ClaimResult,
+    T.UpdatedTask,
+    T.ReadTasksData,
+    T.MemoryRead,
+    T.MemoryAccess,
+    AI.CreatedInvite,
+    AI.Invites,
+    AI.Revoked,
+    AI.Admission,
   ]),
 );
 /** Updates use compact context while retaining the shared failure and metadata contract. */

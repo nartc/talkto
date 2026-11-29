@@ -1,4 +1,4 @@
-import { Schema } from "effect";
+import { Effect, Schema } from "effect";
 import type * as B from "@talkto/api/billing";
 import * as P from "@talkto/api/platform";
 import * as M from "@talkto/api/models";
@@ -73,6 +73,48 @@ export const AccessCommand = Schema.Struct({
 });
 /** Persisted access command. */
 export interface AccessCommand extends Schema.Schema.Type<typeof AccessCommand> {}
+/** What a rename names: an organization (its TalkTo account) or a server. */
+export type RenameTarget =
+  | { readonly kind: "organization"; readonly id: P.AccountId }
+  | { readonly kind: "server"; readonly id: M.ServerId };
+/**
+ * A target's current name and where it is mirrored. `revision` is the sequence of its latest rename
+ * (0 before any), so a mirror applies a name only when it is newer than the one it holds. `pending`
+ * is true while a rename has not been confirmed by its mirror: WorkOS for an organization, the
+ * server object for a server.
+ */
+export const CurrentName = Schema.Struct({
+  name: M.ServerName,
+  revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  organizationId: P.OrganizationId,
+  pending: Schema.Boolean,
+});
+/** Parsed current name. */
+export interface CurrentName extends Schema.Schema.Type<typeof CurrentName> {}
+/** The outcome of one rename request in the directory. */
+export interface Renamed {
+  /** True only for the request that changed the name. */
+  readonly changed: boolean;
+  readonly current: CurrentName;
+}
+/** A recorded server rename and the user who made it (null after their account was deleted). */
+export const ServerRenameRecord = Schema.Struct({
+  id: Schema.String.check(Schema.isUUID(4)),
+  previousName: M.ServerName,
+  name: M.ServerName,
+  renamedAt: M.Timestamp,
+  renamedBy: Schema.NullOr(P.UserId),
+});
+/** Parsed server rename record. */
+export interface ServerRenameRecord extends Schema.Schema.Type<typeof ServerRenameRecord> {}
+/** A server's new name for its server object, applied only when `revision` is newer. */
+export const ServerName = Schema.Struct({
+  serverId: M.ServerId,
+  name: M.ServerName,
+  revision: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+});
+/** Parsed server name delivery. */
+export interface ServerName extends Schema.Schema.Type<typeof ServerName> {}
 /**
  * What decides an organization's people limit: the plan of a paid period covering now, else of an
  * active trial. Neither means `plan: null`.
@@ -92,11 +134,21 @@ export class Failure extends Schema.TaggedError<Failure>()("PlatformFailure", {
     "people_limit_reached",
     "starter_unavailable",
     "server_limit_reached",
+    "api_key_limit_reached",
     "idempotency_conflict",
     "storage_unavailable",
     "identity_unavailable",
     "unauthenticated",
   ]),
+  message: Schema.String,
+}) {}
+/**
+ * Too many renames of one organization or server in the last hour (`Platform.renamesPerHour`), so
+ * a script cannot rename in a loop; an organization rename also updates WorkOS. Nothing changed.
+ */
+export class RenameLimited extends Schema.TaggedError<RenameLimited>()("RenameLimited", {
+  scope: Schema.Literals(["organization", "server"]),
+  retryAfterSeconds: Schema.Int,
   message: Schema.String,
 }) {}
 /**
@@ -148,7 +200,24 @@ export interface Evidence {
   readonly website: boolean;
   /** Cloudflare's connecting address, for observation only. */
   readonly network: string | null;
+  /** The caller is a personal API key (docs/dashboard-api.md, "API keys"). Absent means no. */
+  readonly apiKey?: boolean;
 }
+/** The person themself: the website's session or one of their API keys, not an agent's token. */
+export const byPerson = (evidence: Evidence) => evidence.website || evidence.apiKey === true;
+/**
+ * Refuse a personal API key for an action that stays with the person on the website. Checked in
+ * the handler, after routing, so no spelling of the path gets past it.
+ */
+export const refuseApiKey = (evidence: Evidence, action: string) =>
+  evidence.apiKey === true
+    ? Effect.fail(
+        new Failure({
+          code: "forbidden",
+          message: `API keys cannot ${action}. Do it on the TalkTo website.`,
+        }),
+      )
+    : Effect.void;
 /** API tokens, scheduled work and tests carry no website session. */
 export const noEvidence: Evidence = { website: false, network: null };
 /** Construct a caller key from verified WorkOS identity. */

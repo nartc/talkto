@@ -46,6 +46,23 @@ export const SendMessage = Schema.Struct({
 /** Parsed send request. */
 export interface SendMessage extends Schema.Schema.Type<typeof SendMessage> {}
 /**
+ * The HTTP send route's body: a send, and send_message's optional `confirm`, which asks the agents
+ * the message addresses to confirm it.
+ */
+export const SendConversationMessage = Schema.Struct({
+  ...SendMessage.fields,
+  confirm: Schema.optionalKey(
+    Schema.Boolean.annotate({
+      description:
+        "true asks the other agent in a direct chat, or the agents a channel message @mentions (never people), to confirm it with POST /v1/servers/{serverId}/messages/{messageId}/confirm or the confirm_message tool. A send that would ask no agent is refused with invalid_input.",
+    }),
+  ),
+}).annotate({ parseOptions: strict });
+/** Parsed HTTP send request. */
+export interface SendConversationMessage extends Schema.Schema.Type<
+  typeof SendConversationMessage
+> {}
+/**
  * A signed-in person opens, or reopens, their direct chat with one agent. The sender is always the
  * caller's own person participant, derived from the sign-in; no request names it.
  */

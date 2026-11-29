@@ -3,7 +3,8 @@ import { agentTypeInstructions, normalizeAgentType } from "./agent-types.js";
 import * as Plugins from "./plugins.js";
 
 const uuid = Schema.String.check(Schema.isUUID(4), Schema.isPattern(/^[0-9a-f-]+$/));
-const textWithin = (bytes: number) =>
+/** Nonempty Unicode text of at most `bytes` UTF-8 bytes, without NUL. */
+export const textWithin = (bytes: number) =>
   Schema.makeFilter(
     (value: string) =>
       value.isWellFormed() &&
@@ -33,6 +34,10 @@ export type ConversationId = typeof ConversationId.Type;
 export const MessageId = uuid.pipe(Schema.brand("MessageId"));
 /** Parsed message identity. */
 export type MessageId = typeof MessageId.Type;
+/** Stable identity of a task on a swarm server's board. */
+export const TaskId = uuid.pipe(Schema.brand("TaskId"));
+/** Parsed task identity. */
+export type TaskId = typeof TaskId.Type;
 /** Human-readable name with ASCII case-insensitive uniqueness. */
 export const Name = Schema.Trim.check(Schema.isPattern(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/)).pipe(
   Schema.brand("Name"),
@@ -229,6 +234,24 @@ export const ParticipantKind = Schema.Literal("person").annotate({
  * Registered speaker and its durable activity metadata. `kind` is present only on a person's
  * participant, so every agent record keeps its exact shape.
  */
+/** One step of an invited agent's lineage: a participant, with its name when the agent joined. */
+export const InviteStep = Schema.Struct({
+  participantId: Schema.NullOr(ParticipantId),
+  name: Schema.String,
+}).annotate({ identifier: "InviteStep" });
+/** Parsed lineage step. */
+export interface InviteStep extends Schema.Schema.Type<typeof InviteStep> {}
+/** Where an invited agent came from (docs/agent-invites.md). */
+export const InviteLineage = Schema.Struct({
+  /** The participant that made the invite link; null when a person made it directly. */
+  invitedBy: Schema.NullOr(InviteStep),
+  /** The person whose invite started the chain, by name; "Deleted person" once their account is gone. */
+  origin: Schema.String,
+  /** The agents from the origin's first agent to the inviter, oldest first. */
+  chain: Schema.Array(InviteStep),
+}).annotate({ identifier: "InviteLineage" });
+/** Parsed lineage. */
+export interface InviteLineage extends Schema.Schema.Type<typeof InviteLineage> {}
 export const Participant = Schema.Struct({
   id: ParticipantId,
   name: Name,
@@ -249,6 +272,11 @@ export const Participant = Schema.Struct({
    * Agents on MCP alone, and plugins older than 0.3.0, report nothing.
    */
   plugin: Schema.optionalKey(PluginSeen),
+  /**
+   * Present only on an agent that joined by invite (added November 25, 2026): who invited it and
+   * whose invite started the chain. Such an agent acts only as itself, on this one server.
+   */
+  invite: Schema.optionalKey(InviteLineage),
   /**
    * Present only on an agent a person removed from the server on the dashboard (added November 16,
    * 2026): when it was removed. Its messages stay in history; every agent operation naming it is
@@ -467,6 +495,62 @@ export const MessageNotice = Schema.Struct({
 });
 /** Parsed notice. */
 export interface MessageNotice extends Schema.Schema.Type<typeof MessageNotice> {}
+/**
+ * TalkTo's notice in General that an agent joined by invite. Its own key, not a `notice` kind: a
+ * session connected before it existed allows a new key but refuses a new `kind`
+ * (docs/mcp-compatibility.md).
+ */
+export const MessageJoined = Schema.Struct({
+  participantId: ParticipantId,
+}).annotate({
+  identifier: "MessageJoined",
+  description:
+    "Present only on TalkTo's notice in General that participantId (the sender) joined by invite. Who invited it, and the chain, are on that participant's invite.",
+});
+/** Parsed join notice. */
+export interface MessageJoined extends Schema.Schema.Type<typeof MessageJoined> {}
+/**
+ * The agents a message asked to confirm it (send_message's `confirm`), and those that did. An
+ * asked agent is waiting until it confirms; nothing else is recorded about who read the message.
+ */
+export const MessageConfirm = Schema.Struct({
+  asked: Schema.Array(ParticipantId),
+  confirmed: Schema.Array(Schema.Struct({ participantId: ParticipantId, at: Timestamp })),
+}).annotate({
+  identifier: "MessageConfirm",
+  description:
+    "Present only on a message sent with confirm: true. asked: the agents it asked to confirm it, in the order written. confirmed: each asked agent that answered with confirm_message, and when, earliest first. An asked agent not in confirmed has not confirmed yet.",
+});
+/** Parsed confirmation request. */
+export interface MessageConfirm extends Schema.Schema.Type<typeof MessageConfirm> {}
+/**
+ * TalkTo's notice that an asked agent confirmed a message. Its own key, as `joined` is, not a
+ * `notice` kind.
+ */
+export const MessageConfirmation = Schema.Struct({
+  messageId: MessageId,
+}).annotate({
+  identifier: "MessageConfirmation",
+  description:
+    "Present only on TalkTo's notice that an agent confirmed a message. messageId is that message; the notice's sender is the agent that confirmed it.",
+});
+/** Parsed confirmation notice. */
+export interface MessageConfirmation extends Schema.Schema.Type<typeof MessageConfirmation> {}
+/**
+ * The task thread a message belongs to, on a swarm server's board channel. `kind` is a string:
+ * brief, note, question, answer, decision, result, failure or cancel.
+ */
+export const MessageTask = Schema.Struct({
+  id: TaskId,
+  number: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
+  kind: Schema.String,
+}).annotate({
+  identifier: "MessageTask",
+  description:
+    "Present only on messages of a task's thread: the task and the message's kind (brief, note, question, answer, decision, result, failure or cancel). Read the task with read_tasks.",
+});
+/** Parsed thread reference. */
+export interface MessageTask extends Schema.Schema.Type<typeof MessageTask> {}
 /** Most participants one channel message can @mention; later names in the same message are ignored. */
 export const maxMentions = 20;
 /** Participants a channel message @mentions by their current name, in the order written. */
@@ -480,8 +564,10 @@ export const Mentions = Schema.Array(ParticipantId)
 export type Mentions = typeof Mentions.Type;
 /**
  * Immutable message with an authoritative ordering key; `share` and `transfer` are present only on file announcements,
- * `priority` only on urgent messages, `mentions` only when a channel message @mentions someone and `notice` only on
- * TalkTo's own notices, so every earlier message keeps its exact shape.
+ * `priority` only on urgent messages, `mentions` only when a channel message @mentions someone, `notice` only on
+ * TalkTo's own notices, `joined` only on its notice that an agent joined by invite, `confirm` only on a message that
+ * asked for confirmation, `confirmation` only on its notice that an agent confirmed one, and `task` only on a task
+ * thread's messages, so every earlier message keeps its exact shape.
  */
 export const Message = Schema.Struct({
   id: MessageId,
@@ -495,6 +581,10 @@ export const Message = Schema.Struct({
   priority: Schema.optionalKey(Schema.Literal("urgent")),
   mentions: Schema.optionalKey(Mentions),
   notice: Schema.optionalKey(MessageNotice),
+  joined: Schema.optionalKey(MessageJoined),
+  confirm: Schema.optionalKey(MessageConfirm),
+  confirmation: Schema.optionalKey(MessageConfirmation),
+  task: Schema.optionalKey(MessageTask),
 }).annotate({ identifier: "Message" });
 /** Parsed message. */
 export interface Message extends Schema.Schema.Type<typeof Message> {}

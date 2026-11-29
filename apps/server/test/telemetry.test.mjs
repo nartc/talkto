@@ -178,7 +178,216 @@ for (const traceRate of [1, 0])
       assert.equal(d1.tags["talkto.failure_kind"], "connection_lost");
       assert.equal(d1.tags["talkto.operation"], "fixture.d1");
       assert.equal(d1.exception.values.length, 1);
+      // Cloudflare's runtime flags are separate tags beside the unchanged failure kind.
+      assert.equal((await x.raw("/__telemetry/runtime-flags")).status, 200);
+      const flagged = await received(
+        (event) => event.tags?.["talkto.request_id"] === "fixture-flags",
+      );
+      assert.equal(flagged.tags["talkto.failure_kind"], "overloaded");
+      assert.equal(flagged.tags["talkto.cf_retryable"], "true");
+      assert.equal(flagged.tags["talkto.cf_overloaded"], "true");
+      assert.equal(flagged.tags["talkto.cf_remote"], "false");
+      assert.equal(flagged.tags["talkto.step"], undefined);
+      const kept = await received(
+        (event) => event.tags?.["talkto.request_id"] === "fixture-kept-flags",
+      );
+      assert.equal(kept.tags["talkto.failure_kind"], "retryable");
+      assert.equal(kept.tags["talkto.cf_retryable"], "true");
+      assert.equal(kept.tags["talkto.cf_overloaded"], undefined);
+      // A get_updates whose server-object call fails in the runtime names the step; the client
+      // sees the same internal_error as before.
+      const organization = await x.mcpToken(account.organizationId);
+      for (const [step, waitSeconds] of [
+        ["invoke", 0],
+        ["first_read", 5],
+      ]) {
+        await x.raw(`/__telemetry/server-fault?server=${server.id}&step=${step}`);
+        const updates = await x.mcp(
+          organization,
+          "get_updates",
+          {
+            serverId: server.id,
+            participantId: registered.item.id,
+            mode: "start",
+            startAt: "now",
+            channelIds: [],
+            directChats: "own",
+            waitSeconds,
+          },
+          true,
+        );
+        assert.equal(updates.error.code, "internal_error");
+        assert.equal(
+          updates.error.message,
+          "An internal error occurred. Use the request ID for diagnosis. Retain creation request keys when retrying.",
+        );
+        assert.doesNotMatch(JSON.stringify(updates), /PRIVATE_|first_read|cf_|"step"/);
+        const failed = await received(
+          (event) => event.tags?.["talkto.request_id"] === updates.meta.requestId,
+        );
+        assert.equal(failed.tags["talkto.step"], step, step);
+        assert.equal(failed.tags["talkto.operation"], "mcp.get_updates");
+        assert.equal(failed.exception.values[0].value, "Unexpected application failure");
+        // Each fault comes from the server object, so Cloudflare flags it remote.
+        assert.equal(failed.tags["talkto.cf_remote"], "true", step);
+      }
+      // A watch that fails to open does not fail the call: it polls until its deadline and
+      // answers with a page, and Sentry gets a warning tagged with the step and runtime flags.
+      await x.raw(`/__telemetry/server-fault?server=${server.id}&step=watch`);
+      const started = Date.now();
+      const polled = await x.mcp(organization, "get_updates", {
+        serverId: server.id,
+        participantId: registered.item.id,
+        mode: "start",
+        startAt: "now",
+        channelIds: [],
+        directChats: "own",
+        waitSeconds: 4,
+      });
+      assert.equal(polled.error, undefined);
+      assert.ok(Date.now() - started >= 3_000, "the call is still held until its deadline");
+      const fallback = await received((event) => event.tags?.["talkto.code"] === "watch_fallback");
+      assert.equal(fallback.level, "warning");
+      assert.equal(fallback.tags["talkto.step"], "watch");
+      assert.equal(fallback.tags["talkto.operation"], "TalkTo.getUpdates");
+      assert.equal(fallback.tags["talkto.cf_remote"], "true");
+      assert.doesNotMatch(JSON.stringify(fallback), /PRIVATE_/);
+      assert.equal(
+        fallback.tags["talkto.cf_overloaded"],
+        undefined,
+        "a polled watch is not overloaded",
+      );
+      // An overloaded object at the watch's open is neither read nor polled: the agent is told to
+      // call again (storage_unavailable), at once, and Sentry gets a warning, not an error.
+      const served = async () =>
+        (await (await x.raw(`/__telemetry/served?server=${server.id}`)).json()).served;
+      await x.raw(`/__telemetry/server-fault?server=${server.id}&step=overloaded`);
+      const servedBefore = await served();
+      const busyStarted = Date.now();
+      const busy = await x.mcp(
+        organization,
+        "get_updates",
+        {
+          serverId: server.id,
+          participantId: registered.item.id,
+          mode: "start",
+          startAt: "now",
+          channelIds: [],
+          directChats: "own",
+          waitSeconds: 4,
+        },
+        true,
+      );
+      assert.equal(busy.error.code, "storage_unavailable", JSON.stringify(busy));
+      assert.equal(
+        busy.error.message,
+        "The server is briefly unavailable. Nothing was lost: call again in a few seconds.",
+      );
+      assert.ok(Date.now() - busyStarted < 2_000, "answered at once, not held or polled");
+      assert.equal(await served(), servedBefore, "no read and no poll of the busy object");
+      assert.doesNotMatch(JSON.stringify(busy), /PRIVATE_/);
+      const unavailable = await received(
+        (event) =>
+          event.fingerprint?.[0] === "talkto-read-unavailable" &&
+          event.tags?.["talkto.step"] === "watch",
+      );
+      assert.equal(unavailable.level, "warning");
+      assert.deepEqual(unavailable.fingerprint, ["talkto-read-unavailable"]);
+      assert.equal(unavailable.tags["talkto.operation"], "mcp.get_updates");
+      assert.equal(unavailable.tags["talkto.cf_overloaded"], "true");
+      assert.equal(unavailable.tags["talkto.code"], "storage_unavailable");
+      assert.equal(
+        events.filter(
+          (event) =>
+            event.tags?.["talkto.request_id"] === busy.meta.requestId &&
+            event.tags?.["talkto.code"] === "internal_error",
+        ).length,
+        0,
+      );
+      // A reset while the call is held closes the watch; its last read goes to a new stub, since
+      // the old one fails every call after a reset, and the call answers with a page.
+      const failures = () =>
+        events.filter((event) => event.tags?.["talkto.code"] === "internal_error").length;
+      const before = failures();
+      await x.raw(`/__telemetry/server-fault?server=${server.id}&step=reset`);
+      const reset = await x.mcp(organization, "get_updates", {
+        serverId: server.id,
+        participantId: registered.item.id,
+        mode: "start",
+        startAt: "now",
+        channelIds: [],
+        directChats: "own",
+        waitSeconds: 4,
+      });
+      assert.equal(reset.error, undefined, JSON.stringify(reset.error));
+      assert.equal(failures(), before);
+      await x.raw(`/__telemetry/server-fault?server=${server.id}&step=none`);
       assert.equal(events.filter((event) => event.type === "transaction").length, 0);
       assert.doesNotMatch(bodies.join("\n"), /PRIVATE_/);
     }
   });
+
+test("an R2 size check that fails twice is tagged with R2's safe failure kind", async (t) => {
+  const events = [];
+  const bodies = [];
+  const x = await start(t, {
+    transfers: true,
+    traceRate: 0,
+    telemetry: async (request) => {
+      const body = await request.text();
+      bodies.push(body);
+      const lines = body.trim().split("\n");
+      for (let i = 1; i + 1 < lines.length; i += 2)
+        if (JSON.parse(lines[i]).type === "event") events.push(JSON.parse(lines[i + 1]));
+      return Response.json({});
+    },
+  });
+  const account = await x.account();
+  const credential = await x.mcpToken(account.organizationId);
+  const server = await x.server(account.id);
+  const call = (name, args, error = false) =>
+    x.mcp(credential, name, { serverId: server.id, ...args }, error);
+  const sender = await call("register_participant", {
+    name: "sender",
+    agentType: "claude-code",
+    requestKey: randomUUID(),
+  });
+  const prepared = await call("prepare_transfer", {
+    participantId: sender.data.item.id,
+    requestKey: randomUUID(),
+    name: "report.pdf",
+    kind: "file",
+    bytes: 16,
+    sha256: "a".repeat(64),
+  });
+  const key = `r30/${server.id}/${prepared.data.transferId}/payload`;
+  await x.control(`transfer-object?key=${encodeURIComponent(key)}&bytes=16`);
+  await x.control(`transfer-head-faults?server=${server.id}&count=2`);
+  const failed = await call(
+    "complete_transfer",
+    {
+      participantId: sender.data.item.id,
+      requestKey: randomUUID(),
+      target: { kind: "conversation", conversationId: sender.data.generalConversationId },
+      transferId: prepared.data.transferId,
+      body: "The report.",
+    },
+    true,
+  );
+  assert.equal(failed.error.code, "files_unavailable");
+  const deadline = Date.now() + 10_000;
+  const reported = () =>
+    events.find((event) => event.tags?.["talkto.request_id"] === failed.meta.requestId);
+  while (reported() === undefined && Date.now() < deadline)
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  const event = reported();
+  assert.ok(event, "the failure is reported");
+  assert.equal(event.tags["talkto.code"], "files_unavailable");
+  assert.equal(event.tags["talkto.stage"], "files");
+  assert.equal(event.tags["talkto.operation"], "size");
+  assert.equal(event.tags["talkto.failure_kind"], "r2_10001");
+  // R2's message, the object key and the server ID never leave the Worker.
+  const sent = bodies.join("\n");
+  assert.doesNotMatch(sent, /PRIVATE_R2_FAILURE|internal error\. \(10001\)/);
+  assert.ok(!sent.includes(key) && !sent.includes(server.id));
+});

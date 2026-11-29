@@ -416,6 +416,7 @@ test("human setup joins a colleague without granting server access and supplies 
     createServer: true,
     manageMembers: true,
     manageBilling: true,
+    rename: true,
   });
   const root = `/v1/accounts/${account.id}`;
   const personal = await x.server(account.id, { name: "Personal" });
@@ -436,6 +437,7 @@ test("human setup joins a colleague without granting server access and supplies 
     createServer: true,
     manageMembers: false,
     manageBilling: false,
+    rename: false,
   });
   const members = (await x.call("user_alice", "GET", `${root}/members`)).items;
   assert.equal(members.find((m) => m.userId === "user_bob").user.email, "user_bob@example.com");
@@ -1168,11 +1170,15 @@ test("MCP authentication discovery, catalog, instructions and protocol compatibi
       "retire_participant",
       "read_messages",
       "send_message",
+      "confirm_message",
       "create_channel",
       "set_channel_archived",
       "create_signal",
       "revoke_signal",
       "send_feedback",
+      "create_agent_invite",
+      "list_agent_invites",
+      "revoke_agent_invite",
     ],
   );
   const feedbackTool = catalog.result.tools.find((tool) => tool.name === "send_feedback");
@@ -1723,7 +1729,7 @@ test("SDK v2 validates schemas and tools independently in modern and legacy mode
     });
     try {
       await client.connect(transport);
-      assert.equal((await client.listTools()).tools.length, 12);
+      assert.equal((await client.listTools()).tools.length, 16);
       const result = await client.callTool({ name: "get_context", arguments: {} });
       assert.equal(result.structuredContent.data.kind, "servers");
       assert.match(result.structuredContent.meta.instructions.text, /talkto:\/\/instructions/);

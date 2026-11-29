@@ -13,6 +13,8 @@ import type * as R from "@talkto/api/renames";
 import type * as Removals from "@talkto/api/removals";
 import type * as P from "@talkto/api/plugins";
 import type * as History from "./history/model.js";
+import type { BoardStore } from "./board/store.js";
+import type { MemoryStore } from "./memory/store.js";
 
 type Read<A> = Effect.Effect<A, E.StorageUnavailable>;
 /** Creation metadata used for scoped idempotency; not exposed to agents. */
@@ -91,13 +93,21 @@ export interface RemovalChange {
   readonly byId: M.ParticipantId;
   readonly at: M.Timestamp;
 }
-/** The newest incoming messages after a boundary, newest first, and how many are urgent. */
+/**
+ * The newest incoming items after a boundary, newest first, and how many are urgent. Items are
+ * messages and, for task readers, task events: both are UUIDs, so a signal link's `cursor` names
+ * either.
+ */
 export interface SignalTally {
   readonly newest: ReadonlyArray<M.MessageId>;
   readonly urgent: number;
 }
 /** Cohesive persistence capabilities available only inside one synchronous transaction. */
 export interface Session {
+  /** The task board's tables (migrations/board.sql). */
+  readonly board: BoardStore;
+  /** Swarm memory's ledger (migrations/memory-repository.sql). */
+  readonly memory: MemoryStore;
   readonly updatesHead: () => Read<{
     readonly generation: U.Generation;
     readonly sequence: number;
@@ -368,11 +378,26 @@ export interface Session {
     message: M.Message,
     notice: Pick<M.MessageNotice, "kind" | "channelId">,
   ) => Read<void>;
+  /** Mark a message appended in this same transaction as the notice that an agent joined by invite. */
+  readonly addJoinNotice: (message: M.Message, participantId: M.ParticipantId) => Read<void>;
   /** Record whom a channel message appended in this same transaction @mentions, in order. */
   readonly addMentions: (
     message: M.Message,
     participantIds: ReadonlyArray<M.ParticipantId>,
   ) => Read<void>;
+  /** Record which agents a message appended in this same transaction asks to confirm it, in order. */
+  readonly addConfirms: (
+    message: M.Message,
+    participantIds: ReadonlyArray<M.ParticipantId>,
+  ) => Read<void>;
+  /** Record that an asked agent confirmed a message, at `at`; an earlier confirmation is kept. */
+  readonly markConfirmed: (
+    message: M.Message,
+    participantId: M.ParticipantId,
+    at: M.Timestamp,
+  ) => Read<void>;
+  /** Mark a message appended in this same transaction as the notice that `confirmedId` was confirmed. */
+  readonly addConfirmNotice: (message: M.Message, confirmedId: M.MessageId) => Read<void>;
   /** Messages carrying a share, newest first, strictly below the sequence boundary. */
   readonly shares: (boundary: number, limit: number) => Read<ReadonlyArray<M.Message>>;
   /** Where stored history begins once the retention prune removed older messages; else null. */

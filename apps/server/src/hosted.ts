@@ -1,6 +1,8 @@
 import { run } from "@talkto/telemetry/effect";
 import * as A from "@talkto/api/agent";
 import * as Mcp from "./mcp.js";
+import * as BoardSettings from "./board/settings.js";
+import { present } from "./present.js";
 import * as Signals from "./signals.js";
 import * as SignalGuard from "./signal-guard.js";
 import { describeFailure } from "./failure-log.js";
@@ -11,10 +13,7 @@ import * as CloudflareAccess from "./cloudflare-access.js";
 import * as BetterAuthSwitch from "./better-auth-switch.js";
 import * as LocalIdentity from "./platform/local-identity.js";
 import { Context, Effect, Layer, Option, Redacted, Result, Schema } from "effect";
-import { OpenApi } from "effect/unstable/httpapi";
-import { Api } from "@talkto/api/api";
-import * as P from "@talkto/api/platform";
-import * as O from "@talkto/api/onboarding";
+import * as OpenApiDocument from "@talkto/api/openapi";
 import * as Onboarding from "./onboarding/service.js";
 import type * as Starter from "./starter/service.js";
 import * as OnboardingAdapters from "./onboarding/adapters.js";
@@ -22,6 +21,7 @@ import * as OnboardingHttp from "./onboarding/http.js";
 import { Identifiers } from "./talkto.js";
 import * as M from "@talkto/api/models";
 import * as Envelope from "@talkto/api/envelope";
+import * as AI from "@talkto/api/agent-invites";
 import * as Responses from "./responses.js";
 import * as Configuration from "./configuration.js";
 import { capabilities } from "./capabilities.js";
@@ -37,25 +37,23 @@ import * as ActivityD1 from "./platform/activity-d1.js";
 import * as Servers from "./platform/servers.js";
 import * as WorkOS from "./platform/workos.js";
 import { installGuide } from "@talkto/api/agent-guides";
-import instructions from "./instructions.md";
+import { agentGuide } from "./guide.js";
 import skill from "./skill.md";
 import * as Llms from "./llms.js";
 import * as Robots from "./robots.js";
 import { renderDocumentation } from "@talkto/api/documentation";
-import * as BillingApi from "@talkto/api/billing";
 import * as BillingHttp from "./billing/http.js";
 import * as SelfHostRetired from "./selfhost-retired.js";
-import * as StarterApi from "@talkto/api/starter";
 import * as StarterHttp from "./starter/http.js";
-import * as AccountApi from "@talkto/api/account";
-import * as EmailApi from "@talkto/api/email";
 import * as AccountHttp from "./account-deletion/http.js";
 import * as EmailHttp from "./email/http.js";
-import * as SignInsApi from "@talkto/api/sign-ins";
 import * as SignInsHttp from "./sign-ins/http.js";
+import * as ApiKeysHttp from "./api-keys/http.js";
+import * as InvitesHttp from "./invites/http.js";
+import * as InvitesMcp from "./invites/mcp.js";
+import * as McpEvents from "./wakes/mcp-events.js";
+import * as InvitePage from "./invites/page.js";
 import * as FeedbackHttp from "./feedback/http.js";
-import * as ShareApi from "@talkto/api/share";
-import * as FeedbackApi from "@talkto/api/feedback";
 import * as ShareHttp from "./share/http.js";
 import * as GuestsApi from "@talkto/api/guests";
 import * as GuestsHttp from "./guests/http.js";
@@ -110,6 +108,7 @@ const status = (code: Model.Failure["code"]) =>
     people_limit_reached: 409,
     starter_unavailable: 409,
     server_limit_reached: 409,
+    api_key_limit_reached: 409,
     storage_unavailable: 503,
     identity_unavailable: 503,
   })[code];
@@ -120,54 +119,6 @@ const platformPath = (path: string) =>
   path.startsWith("/v1/accounts") ||
   path === "/v1/servers" ||
   /^\/v1\/servers\/[^/]+\/access(?:\/|$)/.test(path);
-const openapi = () => {
-  const core = OpenApi.fromApi(Api);
-  const platform = OpenApi.fromApi(P.Api);
-  const auth = OpenApi.fromApi(P.AuthApi);
-  const billing = OpenApi.fromApi(BillingApi.Api);
-  const onboarding = OpenApi.fromApi(O.Api);
-  const starter = OpenApi.fromApi(StarterApi.Api);
-  const account = OpenApi.fromApi(AccountApi.Api);
-  const email = OpenApi.fromApi(EmailApi.Api);
-  const signIns = OpenApi.fromApi(SignInsApi.Api);
-  const share = OpenApi.fromApi(ShareApi.Api);
-  const feedback = OpenApi.fromApi(FeedbackApi.Api);
-  const guests = OpenApi.fromApi(GuestsApi.Api);
-  return {
-    ...core,
-    paths: {
-      ...core.paths,
-      ...platform.paths,
-      ...auth.paths,
-      ...billing.paths,
-      ...onboarding.paths,
-      ...starter.paths,
-      ...account.paths,
-      ...email.paths,
-      ...signIns.paths,
-      ...share.paths,
-      ...feedback.paths,
-      ...guests.paths,
-    },
-    components: {
-      ...core.components,
-      schemas: {
-        ...core.components?.schemas,
-        ...platform.components?.schemas,
-        ...auth.components?.schemas,
-        ...billing.components?.schemas,
-        ...onboarding.components?.schemas,
-        ...starter.components?.schemas,
-        ...account.components?.schemas,
-        ...email.components?.schemas,
-        ...signIns.components?.schemas,
-        ...share.components?.schemas,
-        ...feedback.components?.schemas,
-        ...guests.components?.schemas,
-      },
-    },
-  };
-};
 const body = Effect.fn("Hosted.readBody")(function* (request: Request) {
   const stream = request.body;
   if (stream === null) return null;
@@ -240,11 +191,58 @@ const onboardingApplication = (
 
 const mcpPath = (path: string) =>
   path === "/mcp" || path === "/.well-known/oauth-protected-resource/mcp";
+/**
+ * `/mcp/join`: an agent redeems an invite code and checks its request, with no sign-in. Each tool
+ * call is the join route it stands for (InvitesHttp.join), so the same limits apply.
+ */
+const joinIngress = Effect.fn("Hosted.mcpJoin")(function* (
+  request: Request,
+  env: Env,
+  meta: Envelope.Meta,
+) {
+  const origin = yield* Configuration.readOrigin(env).pipe(Effect.result);
+  if (Result.isFailure(origin))
+    return Responses.failure(503, "identity_unavailable", "The service is not configured.", meta);
+  if (request.method === "GET" || request.method === "DELETE")
+    return new Response(null, { status: 405, headers: { allow: "POST" } });
+  const payload = yield* body(request).pipe(Effect.result);
+  if (Result.isFailure(payload))
+    return Responses.failure(400, "invalid_input", "The request body could not be read.", meta);
+  if (payload.success === "too_large")
+    return Responses.failure(
+      413,
+      "request_too_large",
+      "The maximum request body is 128 KiB.",
+      meta,
+    );
+  const at = origin.success;
+  return yield* Effect.promise(() =>
+    Mcp.join(
+      new Request(request.url, {
+        method: request.method,
+        headers: request.headers,
+        body: payload.success,
+      }),
+      (command, toolMeta) =>
+        run(
+          InvitesHttp.join(
+            InvitesMcp.joinRequest(request, at, command),
+            env,
+            Responses.metadata(at, toolMeta.requestId),
+            at,
+          ),
+        ).then((response) => InvitesMcp.reply(response, toolMeta)),
+      at,
+    ),
+  );
+});
 const mcpIngress = Effect.fn("Hosted.mcp")(function* (
   request: Request,
   env: Env,
   auth: Authentication,
   waitUntil: (task: Promise<unknown>) => void,
+  /** An invited agent's checked key (`InvitesHttp.genuine`): its one server and its principal. */
+  invited?: { readonly serverId: string; readonly principal: Access.PrincipalKey },
 ) {
   const origin = yield* Configuration.readOrigin(env).pipe(
     Effect.mapError(
@@ -260,7 +258,12 @@ const mcpIngress = Effect.fn("Hosted.mcp")(function* (
   const mcpAuth = auth.mcp;
   // A copy's own sign-in answers agents only when TalkTo runs no OAuth server: Access does.
   const edge = mcpAuth === undefined ? auth.edge : undefined;
-  if (edge === undefined && (issuer === undefined || mcpAuth === undefined))
+  // An invited agent's key needs no sign-in, so a deployment's sign-in setup does not gate it.
+  if (
+    invited === undefined &&
+    edge === undefined &&
+    (issuer === undefined || mcpAuth === undefined)
+  )
     return Responses.failure(
       503,
       "identity_unavailable",
@@ -312,6 +315,88 @@ const mcpIngress = Effect.fn("Hosted.mcp")(function* (
       }),
     );
   }
+  if (invited !== undefined) {
+    const payload = yield* body(request);
+    if (payload === "too_large")
+      return finish(
+        Responses.failure(413, "request_too_large", "The maximum request body is 128 KiB.", meta),
+      );
+    // No feedback (a signed-in person's), no discovery: every call names its one server, and the
+    // server object decides each operation for the invited principal (`Actors.mayRun`).
+    const app: Mcp.Application = {
+      events: async (command) =>
+        command.arguments.serverId === invited.serverId
+          ? env.SERVERS.getByName(invited.serverId).invokeEvents(invited.principal, null, command)
+          : {
+              error: {
+                code: McpEvents.codes.forbidden,
+                message: InvitesMcp.otherServer(invited.serverId),
+              },
+            },
+      invoke: async (command, requestMeta) => {
+        const serverId = command.input.serverId;
+        if (serverId !== invited.serverId)
+          return {
+            error: { code: "forbidden", message: InvitesMcp.otherServer(invited.serverId) },
+            meta: requestMeta,
+          };
+        const caller = { serverId, principalKey: invited.principal, organizationId: null };
+        const reply = await run(
+          Refusals.invokeAgent(
+            caller,
+            command,
+            requestMeta,
+            Effect.suspend(() =>
+              UpdateWait.invokeAgent(
+                () => env.SERVERS.getByName(serverId),
+                caller,
+                command,
+                requestMeta,
+              ),
+            ),
+          ),
+        );
+        // A removed agent's key: "ask for a new invite", never a retryable unavailable server.
+        return Option.isSome(InvitesMcp.unavailable(reply))
+          ? { ...reply, error: { code: "forbidden", message: InvitesMcp.removed } }
+          : reply;
+      },
+      invites: async (command, requestMeta) => {
+        if (command.input.serverId !== invited.serverId)
+          return {
+            error: { code: "forbidden", message: InvitesMcp.otherServer(invited.serverId) },
+            meta: requestMeta,
+          };
+        const reply = await run(
+          InvitesHttp.handle(
+            InvitesMcp.inviteRequest(request, origin, command),
+            env,
+            { principal: invited.principal, userId: null, name: null, byPerson: false },
+            Responses.metadata(origin, requestMeta.requestId),
+            origin,
+          ),
+        ).then((response) => InvitesMcp.reply(response, requestMeta));
+        return Option.isSome(InvitesMcp.unavailable(reply))
+          ? { ...reply, error: { code: "forbidden", message: InvitesMcp.removed } }
+          : reply;
+      },
+    };
+    return yield* Effect.promise(() =>
+      Mcp.fetch(
+        new Request(request.url, {
+          method: request.method,
+          headers: request.headers,
+          body: payload,
+        }),
+        app,
+        origin,
+        capabilities(env),
+        BoardSettings.fromEnv(env),
+        BoardSettings.memoryFromEnv(env),
+        InvitesMcp.tools,
+      ).then(finish),
+    );
+  }
   const refuse = (failure: Model.Failure) => {
     const response = Responses.failure(status(failure.code), failure.code, failure.message, meta);
     if (failure.code === "unauthenticated" && edge === undefined) {
@@ -355,6 +440,27 @@ const mcpIngress = Effect.fn("Hosted.mcp")(function* (
   const app: Mcp.Application = {
     feedback: (input, requestMeta) =>
       FeedbackHttp.agent(request, actor, input, requestMeta, env, application(env, auth.identity)),
+    // An agent of the signed-in person's acts here, never the person: approving stays theirs.
+    invites: (command, requestMeta) =>
+      run(
+        Effect.gen(function* () {
+          const name =
+            command.tool === AI.createToolName
+              ? InvitesHttp.originName(
+                  yield* Platform.Identity.use((identity) => identity.user(actor.userId)).pipe(
+                    Effect.provide(auth.identity),
+                  ),
+                )
+              : null;
+          return yield* InvitesHttp.handle(
+            InvitesMcp.inviteRequest(request, origin, command),
+            env,
+            { principal: actor.principalKey, userId: actor.userId, name, byPerson: false },
+            Responses.metadata(origin, requestMeta.requestId),
+            origin,
+          );
+        }),
+      ).then((response) => InvitesMcp.reply(response, requestMeta)),
     events: (command) =>
       env.SERVERS.getByName(command.arguments.serverId).invokeEvents(
         actor.principalKey,
@@ -431,7 +537,7 @@ const mcpIngress = Effect.fn("Hosted.mcp")(function* (
           resultMeta = {
             ...resultMeta,
             instructionSheet: renderDocumentation(
-              instructions,
+              agentGuide(BoardSettings.memoryFromEnv(env)),
               new URL(requestMeta.instructions.url).origin,
             ),
           };
@@ -462,16 +568,24 @@ const mcpIngress = Effect.fn("Hosted.mcp")(function* (
       };
       // An early retry of a refused read is answered from the Worker's memory; a waiting
       // get_updates is held here, on a watch, not in the server object.
-      return run(
+      const reply = await run(
         Refusals.invokeAgent(
           caller,
           command,
           requestMeta,
           Effect.suspend(() =>
-            UpdateWait.invokeAgent(env.SERVERS.getByName(serverId), caller, command, requestMeta),
+            UpdateWait.invokeAgent(
+              () => env.SERVERS.getByName(serverId),
+              caller,
+              command,
+              requestMeta,
+            ),
           ),
         ),
       );
+      if (command.tool === "retire_participant" && "data" in reply)
+        await run(InvitesHttp.revokeRemovedInvites(env, serverId, command.input.agentId));
+      return reply;
     },
   };
   return yield* Effect.promise(() =>
@@ -480,6 +594,8 @@ const mcpIngress = Effect.fn("Hosted.mcp")(function* (
       app,
       origin,
       capabilities(env),
+      BoardSettings.fromEnv(env),
+      BoardSettings.memoryFromEnv(env),
     ).then(finish),
   );
 });
@@ -624,11 +740,16 @@ export function makeWorker(
             (serverId) => env.SERVERS.getByName(serverId),
             SignalGuard.make(env, request),
           );
-        if (mcpPath(url.pathname)) {
+        // Joining with an invite code over MCP: no sign-in and no protected-resource metadata.
+        if (url.pathname === "/mcp/join") {
           const result = await run(
             authenticate(env).pipe(
+              // Behind Cloudflare Access an outside agent cannot reach this; Better Auth, like
+              // WorkOS, lets it join.
               Effect.flatMap((auth) =>
-                mcpIngress(request, env, auth, (task) => context?.waitUntil(task)),
+                auth.signIn === "cloudflare-access"
+                  ? Effect.succeed(InvitesHttp.hostedOnly(meta))
+                  : joinIngress(request, env, meta),
               ),
               Effect.result,
             ),
@@ -642,20 +763,66 @@ export function makeWorker(
                 meta,
               );
         }
+        if (mcpPath(url.pathname)) {
+          // An invited agent's key on /mcp: checked like on the HTTP API, and refused with 403,
+          // never the 401 that would send an MCP client to sign-in (docs/agent-invites.md).
+          const invitedKey = url.pathname === "/mcp" ? InvitesHttp.bearerKey(request) : undefined;
+          const waitUntil = (task: Promise<unknown>) => context?.waitUntil(task);
+          const result = await run(
+            authenticate(env).pipe(
+              Effect.flatMap((auth) =>
+                invitedKey === undefined
+                  ? mcpIngress(request, env, auth, waitUntil)
+                  : auth.signIn === "cloudflare-access"
+                    ? Effect.succeed(
+                        Responses.failure(
+                          403,
+                          "forbidden",
+                          "Invited agents' keys do not work on a copy behind Cloudflare Access.",
+                          meta,
+                        ),
+                      )
+                    : InvitesHttp.genuine(request, env, invitedKey, meta).pipe(
+                        Effect.flatMap((checked) =>
+                          checked.kind === "refused"
+                            ? Effect.succeed(checked.response)
+                            : mcpIngress(request, env, auth, waitUntil, checked),
+                        ),
+                      ),
+              ),
+              Effect.result,
+            ),
+          );
+          return Result.isSuccess(result)
+            ? result.success
+            : Responses.failure(
+                status(result.failure.code),
+                result.failure.code,
+                result.failure.message,
+                meta,
+              );
+        }
+        // The invite join page answers HEAD with GET's headers, no body.
+        if (request.method === "HEAD" && url.pathname === InvitePage.path) return InvitePage.head();
         if (request.method === "GET") {
           if (url.pathname === "/health") return Response.json({ status: "ok", meta });
           if (url.pathname === "/v1/offers") return await run(StarterHttp.offers(env, meta));
           if (url.pathname === "/instructions")
-            return new Response(renderDocumentation(instructions, url.origin), {
-              headers: { "content-type": "text/plain; charset=utf-8" },
-            });
+            return new Response(
+              renderDocumentation(agentGuide(BoardSettings.memoryFromEnv(env)), url.origin),
+              {
+                headers: { "content-type": "text/plain; charset=utf-8" },
+              },
+            );
+          if (url.pathname === InvitePage.path) return InvitePage.serve(url.origin);
           if (url.pathname === "/skill.md")
             return new Response(renderDocumentation(skill, url.origin), {
               headers: { "content-type": "text/markdown; charset=utf-8" },
             });
-          if (Llms.isLlmsPath(url.pathname)) return await Llms.serve(request, env.ASSETS);
+          if (Llms.isLlmsPath(url.pathname))
+            return await Llms.serve(request, env.ASSETS, BoardSettings.memoryFromEnv(env));
           if (url.pathname === Robots.path) return Robots.serve(request, Robots.isProduction(env));
-          if (url.pathname === "/openapi.json") return Response.json(openapi());
+          if (url.pathname === "/openapi.json") return Response.json(OpenApiDocument.document());
           if (url.pathname === "/auth") {
             const config = await run(WorkOS.configuration(env).pipe(Effect.result));
             if (Result.isFailure(config))
@@ -682,10 +849,65 @@ export function makeWorker(
               ),
             );
             const auth = yield* authenticate(env);
+            const inviteUrl = new URL(request.url);
+            // Agent invites (docs/agent-invites.md): redeeming a code and checking a request need
+            // no sign-in, so they are answered before any.
+            if (InvitesHttp.isJoinPath(inviteUrl.pathname) && auth.signIn === "cloudflare-access")
+              return InvitesHttp.hostedOnly(meta);
+            if (InvitesHttp.isJoinPath(inviteUrl.pathname))
+              return yield* InvitesHttp.join(
+                request,
+                env,
+                Responses.metadata(origin, meta.requestId),
+                origin,
+              );
+            // An invited agent's key: one server, one participant, agent routes only. It is checked
+            // without D1 and passed to the server object as its hash; it is never a person.
+            const invitedKey = InvitesHttp.bearerKey(request);
+            let invited: { readonly principal: Access.PrincipalKey } | undefined;
+            if (invitedKey !== undefined) {
+              // Behind Cloudflare Access an invited agent never gets this far; Better Auth, like
+              // WorkOS, lets the key through to its own check.
+              if (auth.signIn === "cloudflare-access")
+                return Responses.failure(
+                  403,
+                  "forbidden",
+                  "Invited agents' keys do not work on a copy behind Cloudflare Access.",
+                  meta,
+                );
+              const checked = yield* InvitesHttp.verify(
+                request,
+                env,
+                invitedKey,
+                Responses.metadata(origin, meta.requestId),
+              );
+              if (checked.kind === "refused") return checked.response;
+              invited = { principal: checked.principal };
+            }
             let verifiedRequest = request;
             let website = false;
             let edgeActor: Model.Actor | undefined;
-            if (auth.edge !== undefined) {
+            let byApiKey = false;
+            // Cloudflare Access checks every request before it gets here, so a copy behind it takes
+            // no keys. Better Auth checks its sessions in this Worker, as WorkOS does, so keys work.
+            const apiKey =
+              auth.signIn === "cloudflare-access" ? undefined : ApiKeysHttp.bearerKey(request);
+            if (invited !== undefined) {
+              // An invited agent is never a person: it has no actor and no WorkOS user, below.
+            } else if (apiKey !== undefined) {
+              const refused = yield* ApiKeysHttp.refusedNetwork(
+                env,
+                request,
+                apiKey,
+                Responses.metadata(origin, meta.requestId),
+              );
+              if (refused !== null) return refused;
+              // A personal API key acts as the person who made it; never as a website session.
+              edgeActor = yield* ApiKeysHttp.authenticate(env, apiKey, request, (task) =>
+                context?.waitUntil(task),
+              );
+              byApiKey = true;
+            } else if (auth.edge !== undefined) {
               const verified = yield* auth.edge.verify(request, "api");
               edgeActor = verified.actor;
               sessionUpdates.push(...(verified.setCookies ?? []));
@@ -704,7 +926,17 @@ export function makeWorker(
               verifiedRequest = new Request(request.url, { headers });
               website = true;
             }
-            const actor = edgeActor ?? (yield* auth.verify(verifiedRequest));
+            // Who is calling: an invited agent (a principal only, on its server's agent routes), or a
+            // person's actor. Only the latter has a WorkOS user.
+            const caller =
+              invited !== undefined
+                ? ({ kind: "invited", principalKey: invited.principal } as const)
+                : ({
+                    kind: "person",
+                    actor: edgeActor ?? (yield* auth.verify(verifiedRequest)),
+                  } as const);
+            const principalKey =
+              caller.kind === "invited" ? caller.principalKey : caller.actor.principalKey;
             const payload = yield* body(request);
             if (payload === "too_large")
               return Responses.failure(
@@ -722,12 +954,17 @@ export function makeWorker(
             headers.delete(Persons.nameHeader);
             headers.delete(UpdateSignal.rereadHeader);
             if (website) headers.set(Access.websiteHeader, Access.websiteSession);
-            headers.set("x-talkto-principal", actor.principalKey);
+            else if (byApiKey) headers.set(Access.websiteHeader, Access.apiKeySession);
+            headers.set("x-talkto-principal", principalKey);
             // Joining or opening a person's chat can create their participant, named from their
             // verified WorkOS profile; nothing in the request names them.
-            if (request.method === "POST" && Persons.createsPerson(url.pathname)) {
+            if (
+              caller.kind === "person" &&
+              request.method === "POST" &&
+              Persons.createsPerson(url.pathname)
+            ) {
               const user = yield* Platform.Identity.use((identity) =>
-                identity.user(actor.userId),
+                identity.user(caller.actor.userId),
               ).pipe(Effect.provide(auth.identity));
               headers.set(Persons.nameHeader, Persons.displayName(user));
             }
@@ -739,7 +976,95 @@ export function makeWorker(
             });
             const requestMeta = Responses.metadata(origin, meta.requestId);
             // Edge-supplied, never a client header: Cloudflare overwrites cf-connecting-ip.
-            const evidence = { website, network: request.headers.get("cf-connecting-ip") };
+            const evidence: Model.Evidence = {
+              website,
+              network: request.headers.get("cf-connecting-ip"),
+              apiKey: byApiKey,
+            };
+            /** Forward to the server object the path names, as this principal. */
+            const forward = (key: Access.PrincipalKey) =>
+              Effect.gen(function* () {
+                const parsed = Schema.decodeUnknownResult(M.ServerId)(url.pathname.split("/")[3]);
+                if (!url.pathname.startsWith("/v1/servers/") || Result.isFailure(parsed))
+                  return Responses.failure(
+                    404,
+                    "not_found",
+                    "The API route does not exist.",
+                    requestMeta,
+                  );
+                const caller = {
+                  serverId: parsed.success,
+                  principalKey: key,
+                  organizationId: null,
+                };
+                return yield* Effect.tryPromise({
+                  // An early retry of a refused read is answered from the Worker's memory; a waiting
+                  // POST …/updates is held here, on a watch, not in the server object.
+                  try: () =>
+                    run(
+                      Refusals.forward(
+                        caller,
+                        website,
+                        forwarded,
+                        payload,
+                        meta.requestId,
+                        Effect.suspend(() =>
+                          UpdateWait.forward(
+                            () => env.SERVERS.getByName(parsed.success),
+                            caller,
+                            forwarded,
+                            payload,
+                          ),
+                        ),
+                      ),
+                    ),
+                  // An overloaded, reset or CPU-limited server object lands here; its class is tagged.
+                  catch: (cause) => {
+                    upstream = cause;
+                    return new Model.Failure({
+                      code: "storage_unavailable",
+                      message: "The server is temporarily unavailable.",
+                    });
+                  },
+                });
+              });
+            if (caller.kind === "invited") {
+              if (InvitesHttp.isServerPath(url.pathname))
+                return yield* InvitesHttp.handle(
+                  forwarded,
+                  env,
+                  { principal: principalKey, userId: null, name: null, byPerson: false },
+                  requestMeta,
+                  origin,
+                );
+              // A removed agent's key, or one replaced by a later pickup, resolves to nothing in the
+              // server object: tell the agent to get a new invite, not that the server is gone.
+              return yield* InvitesHttp.stopped(yield* forward(principalKey), requestMeta);
+            }
+            const actor = caller.actor;
+            if (InvitesHttp.isServerPath(url.pathname)) {
+              const name =
+                request.method === "POST" &&
+                (/\/agent-invites$/.test(url.pathname) || /\/remove-invited$/.test(url.pathname))
+                  ? InvitesHttp.originName(
+                      yield* Platform.Identity.use((identity) => identity.user(actor.userId)).pipe(
+                        Effect.provide(auth.identity),
+                      ),
+                    )
+                  : null;
+              return yield* InvitesHttp.handle(
+                forwarded,
+                env,
+                {
+                  principal: actor.principalKey,
+                  userId: actor.userId,
+                  name,
+                  byPerson: Model.byPerson(evidence),
+                },
+                requestMeta,
+                origin,
+              );
+            }
             if (/^\/v1\/(?:starter|accounts\/[^/]+\/starter)$/.test(url.pathname))
               return yield* StarterHttp.handle(
                 forwarded,
@@ -765,6 +1090,8 @@ export function makeWorker(
               return yield* EmailHttp.handle(forwarded, actor, requestMeta, env);
             if (SignInsHttp.isPath(url.pathname))
               return yield* SignInsHttp.handle(forwarded, actor, requestMeta, env, auth.identity);
+            if (ApiKeysHttp.isPath(url.pathname))
+              return yield* ApiKeysHttp.handle(forwarded, actor, requestMeta, evidence, env);
             if (FeedbackHttp.isPath(url.pathname))
               return yield* FeedbackHttp.handle(
                 forwarded,
@@ -783,7 +1110,12 @@ export function makeWorker(
                 auth.identity,
               );
               // A deleted account has no session left to keep; end the website's copy too.
-              if (website && request.method === "POST" && answered.status === 200)
+              if (
+                website &&
+                request.method === "POST" &&
+                AccountHttp.endsSession(url.pathname) &&
+                answered.status === 200
+              )
                 sessionUpdates.push(Browser.clearSession());
               return answered;
             }
@@ -792,6 +1124,7 @@ export function makeWorker(
                 forwarded,
                 actor,
                 requestMeta,
+                evidence,
                 env,
                 application(env, auth.identity),
               );
@@ -816,12 +1149,13 @@ export function makeWorker(
                   try: () =>
                     web.handler(
                       forwarded,
-                      Context.make(
-                        PlatformHttp.RequestContext,
-                        auth.signIn === undefined
-                          ? { actor, meta: requestMeta, evidence }
-                          : { actor, meta: requestMeta, evidence, signIn: auth.signIn },
-                      ),
+                      Context.make(PlatformHttp.RequestContext, {
+                        actor,
+                        meta: requestMeta,
+                        evidence,
+                        boards: BoardSettings.fromEnv(env),
+                        ...present("signIn", auth.signIn),
+                      }),
                     ),
                   catch: (cause) => {
                     upstream = cause;
@@ -835,49 +1169,11 @@ export function makeWorker(
                 yield* Effect.promise(() => web.dispose());
               }
             }
-            const parsed = Schema.decodeUnknownResult(M.ServerId)(url.pathname.split("/")[3]);
-            if (!url.pathname.startsWith("/v1/servers/") || Result.isFailure(parsed))
-              return Responses.failure(
-                404,
-                "not_found",
-                "The API route does not exist.",
-                requestMeta,
-              );
-            const caller = {
-              serverId: parsed.success,
-              principalKey: actor.principalKey,
-              organizationId: null,
-            };
-            return yield* Effect.tryPromise({
-              // An early retry of a refused read is answered from the Worker's memory; a waiting
-              // POST …/updates is held here, on a watch, not in the server object.
-              try: () =>
-                run(
-                  Refusals.forward(
-                    caller,
-                    website,
-                    forwarded,
-                    payload,
-                    meta.requestId,
-                    Effect.suspend(() =>
-                      UpdateWait.forward(
-                        env.SERVERS.getByName(parsed.success),
-                        caller,
-                        forwarded,
-                        payload,
-                      ),
-                    ),
-                  ),
-                ),
-              // An overloaded, reset or CPU-limited server object lands here; its class is tagged.
-              catch: (cause) => {
-                upstream = cause;
-                return new Model.Failure({
-                  code: "storage_unavailable",
-                  message: "The server is temporarily unavailable.",
-                });
-              },
-            });
+            const answered = yield* forward(actor.principalKey);
+            // Removing an agent revokes the invite links it made (docs/agent-invites.md).
+            if (InvitesHttp.isRemoval(request.method, url.pathname))
+              yield* InvitesHttp.removed(env, url.pathname.split("/")[3] ?? "", answered);
+            return answered;
           }).pipe(Effect.result),
         );
         if (Result.isFailure(response)) {
@@ -907,7 +1203,8 @@ export function makeWorker(
         if (Result.isSuccess(parsed)) {
           if (
             parsed.success.error.code === "invitation_limited" ||
-            parsed.success.error.code === "feedback_limited"
+            parsed.success.error.code === "feedback_limited" ||
+            parsed.success.error.code === "rate_limited"
           )
             result.headers.set("retry-after", String(parsed.success.error.retryAfterSeconds));
           return finish(

@@ -43,6 +43,16 @@ import retentionExtension from "../migrations/retention.sql";
 import removalsExtension from "../migrations/removals.sql";
 import historySizeExtension from "../migrations/history-size.sql";
 import wakeTestsExtension from "../migrations/wake-tests.sql";
+import serverNameExtension from "../migrations/server-name.sql";
+import boardExtension from "../migrations/board.sql";
+import taskHoldersExtension from "../migrations/task-holders.sql";
+import taskResultsExtension from "../migrations/task-results.sql";
+import memoryExtension from "../migrations/memory-repository.sql";
+import invitedExtension from "../migrations/invited.sql";
+import joinNoticesExtension from "../migrations/join-notices.sql";
+import confirmsExtension from "../migrations/confirms.sql";
+import * as Board from "./board.js";
+import * as Memory from "./memory.js";
 import type * as Platform from "../platform/model.js";
 
 /** Incremental migrations after the bootstrap schema, applied in order when their version is absent. */
@@ -71,6 +81,16 @@ const extensions: ReadonlyArray<string> = [
   removalsExtension,
   historySizeExtension,
   wakeTestsExtension,
+  serverNameExtension,
+  boardExtension,
+  taskHoldersExtension,
+  // Its cleanup trigger on tasks touches only task_results and task_result_files.
+  taskResultsExtension,
+  // Swarm memory's ledger beside its Git repository: no triggers and no foreign keys.
+  memoryExtension,
+  invitedExtension,
+  joinNoticesExtension,
+  confirmsExtension,
 ];
 
 const epoch = (timestamp: M.Timestamp): number =>
@@ -117,6 +137,18 @@ const pluginColumn = Schema.NullOr(Schema.fromJsonString(pluginReport)).pipe(
     ),
   }),
 );
+// An invited agent's stored lineage (invited.sql); NULL for every other participant. The stored
+// JSON also names the origin's WorkOS user, which decoding drops.
+const inviteColumn = Schema.NullOr(Schema.fromJsonString(M.InviteLineage)).pipe(
+  Schema.decodeTo(Schema.optionalKey(M.InviteLineage), {
+    decode: SchemaGetter.transformOptional<typeof M.InviteLineage.Encoded, M.InviteLineage | null>(
+      Option.flatMap(Option.fromNullOr),
+    ),
+    encode: SchemaGetter.forbidden<M.InviteLineage | null, typeof M.InviteLineage.Encoded>(
+      () => "Participant rows are decoded from storage, never encoded",
+    ),
+  }),
+);
 // Storage yields NULL for agents nobody removed; the model omits the key for them.
 const removedColumn = Schema.NullOr(timestamp).pipe(
   Schema.decodeTo(Schema.optionalKey(M.Timestamp), {
@@ -135,6 +167,7 @@ const participantRow = Schema.Struct({
   kind: kindColumn,
   wakeCadence: cadenceColumn,
   plugin: pluginColumn,
+  invite: inviteColumn,
   removedAt: removedColumn,
 });
 const updateParticipantRow = Schema.Struct({ ...U.Participant.fields, kind: kindColumn });
@@ -234,6 +267,53 @@ const noticeColumn = Schema.NullOr(Schema.fromJsonString(M.MessageNotice)).pipe(
     ),
   }),
 );
+// Storage yields NULL for every message but a join notice; the model omits the key instead.
+const joinedColumn = Schema.NullOr(Schema.fromJsonString(M.MessageJoined)).pipe(
+  Schema.decodeTo(Schema.optionalKey(M.MessageJoined), {
+    decode: SchemaGetter.transformOptional<typeof M.MessageJoined.Encoded, M.MessageJoined | null>(
+      Option.flatMap(Option.fromNullOr),
+    ),
+    encode: SchemaGetter.forbidden<M.MessageJoined | null, typeof M.MessageJoined.Encoded>(
+      () => "Message rows are decoded from storage, never encoded",
+    ),
+  }),
+);
+// Storage yields NULL for messages that asked no one to confirm; the model omits the key instead.
+const confirmColumn = Schema.NullOr(Schema.fromJsonString(M.MessageConfirm)).pipe(
+  Schema.decodeTo(Schema.optionalKey(M.MessageConfirm), {
+    decode: SchemaGetter.transformOptional<
+      typeof M.MessageConfirm.Encoded,
+      M.MessageConfirm | null
+    >(Option.flatMap(Option.fromNullOr)),
+    encode: SchemaGetter.forbidden<M.MessageConfirm | null, typeof M.MessageConfirm.Encoded>(
+      () => "Message rows are decoded from storage, never encoded",
+    ),
+  }),
+);
+// Storage yields NULL for every message but a confirmation notice; the model omits the key instead.
+const confirmationColumn = Schema.NullOr(Schema.fromJsonString(M.MessageConfirmation)).pipe(
+  Schema.decodeTo(Schema.optionalKey(M.MessageConfirmation), {
+    decode: SchemaGetter.transformOptional<
+      typeof M.MessageConfirmation.Encoded,
+      M.MessageConfirmation | null
+    >(Option.flatMap(Option.fromNullOr)),
+    encode: SchemaGetter.forbidden<
+      M.MessageConfirmation | null,
+      typeof M.MessageConfirmation.Encoded
+    >(() => "Message rows are decoded from storage, never encoded"),
+  }),
+);
+// Storage yields NULL for messages outside a task's thread; the model omits the key instead.
+const taskColumn = Schema.NullOr(Schema.fromJsonString(M.MessageTask)).pipe(
+  Schema.decodeTo(Schema.optionalKey(M.MessageTask), {
+    decode: SchemaGetter.transformOptional<typeof M.MessageTask.Encoded, M.MessageTask | null>(
+      Option.flatMap(Option.fromNullOr),
+    ),
+    encode: SchemaGetter.forbidden<M.MessageTask | null, typeof M.MessageTask.Encoded>(
+      () => "Message rows are decoded from storage, never encoded",
+    ),
+  }),
+);
 const messageRow = Schema.Struct({
   ...M.Message.fields,
   createdAt: timestamp,
@@ -242,6 +322,10 @@ const messageRow = Schema.Struct({
   priority: priorityColumn,
   mentions: mentionsColumn,
   notice: noticeColumn,
+  joined: joinedColumn,
+  confirm: confirmColumn,
+  confirmation: confirmationColumn,
+  task: taskColumn,
 });
 const historyRow = Schema.Struct({
   plan: M.HistoryPlan,
@@ -300,6 +384,7 @@ const participantColumns = `id, name, agent_type AS agentType, working_directory
  (SELECT cadence FROM participant_wake_cadence WHERE participant_id=participants.id) AS wakeCadence,
  (SELECT json_object('name',plugin,'version',version,'seenAt',seen_at) FROM participant_plugins
    WHERE participant_id=participants.id) AS plugin,
+ (SELECT lineage FROM invited_agents WHERE participant_id=participants.id) AS invite,
  (SELECT removed_at FROM participant_removals WHERE participant_id=participants.id) AS removedAt`;
 const conversationColumns = `id, kind, created_by_participant_id AS createdByParticipantId,
  created_at AS createdAt, message_count AS messageCount, last_message_at AS lastMessageAt,
@@ -323,7 +408,17 @@ const messageColumns = `id, seq AS sequence, conversation_id AS conversationId, 
   (SELECT json_group_array(x.participant_id) FROM (SELECT participant_id FROM message_mentions
    WHERE seq=messages.seq ORDER BY position) x) END AS mentions,
  (SELECT json_object('kind',n.kind,'channelId',n.channel_id,'channelName',k.name)
-  FROM message_notices n JOIN conversations k ON k.id=n.channel_id WHERE n.message_id=messages.id) AS notice`;
+  FROM message_notices n JOIN conversations k ON k.id=n.channel_id WHERE n.message_id=messages.id) AS notice,
+ (SELECT json_object('participantId',j.participant_id) FROM join_notices j WHERE j.message_id=messages.id) AS joined,
+ CASE WHEN EXISTS (SELECT 1 FROM message_confirms WHERE seq=messages.seq) THEN json_object(
+  'asked',json((SELECT json_group_array(x.participant_id) FROM (SELECT participant_id FROM message_confirms
+   WHERE seq=messages.seq ORDER BY position) x)),
+  'confirmed',json((SELECT json_group_array(json_object('participantId',x.participant_id,
+   'at',strftime('%Y-%m-%dT%H:%M:%fZ',x.confirmed_at/1000.0,'unixepoch'))) FROM (SELECT participant_id,confirmed_at
+   FROM message_confirms WHERE seq=messages.seq AND confirmed_at IS NOT NULL ORDER BY confirmed_at,position) x))) END AS confirm,
+ (SELECT json_object('messageId',f.confirmed_message_id) FROM confirm_notices f WHERE f.message_id=messages.id) AS confirmation,
+ (SELECT json_object('id',tm.task_id,'number',tk.number,'kind',tm.kind)
+  FROM task_messages tm JOIN tasks tk ON tk.id=tm.task_id WHERE tm.message_id=messages.id) AS task`;
 const transferColumns = `id, sender_id AS senderId, grant_id AS grantId, request_key AS requestKey, name, kind, bytes,
  sha256, file_count AS fileCount, manifest_bytes AS manifestBytes, created_at AS createdAt,
  upload_expires_at AS uploadExpiresAt, expires_at AS expiresAt, message_id AS messageId, pool_state AS poolState`;
@@ -346,6 +441,15 @@ const incoming = (selection: U.Selection & { readonly participantId: M.Participa
     selection.participantId,
     selection.participantId,
   ],
+});
+/**
+ * Thread messages delivered to the reader through its task selection (task_message_recipients):
+ * every selection but `tasks: "none"`, which old checkpoints without the field read as `mine`.
+ * Expects `m`.
+ */
+const threaded = (selection: U.Selection & { readonly participantId: M.ParticipantId }) => ({
+  sql: `?<>'none' AND EXISTS (SELECT 1 FROM task_message_recipients tr WHERE tr.participant_id=? AND tr.seq=m.seq)`,
+  bindings: [selection.tasks ?? "mine", selection.participantId],
 });
 /** Channel messages that @mention the reader reach it the way its own direct chats do. Expects `m`. */
 const mentioned = (selection: U.Selection & { readonly participantId: M.ParticipantId }) => ({
@@ -416,6 +520,13 @@ export interface Bootstrap {
   readonly grantId: M.GrantId | null;
   readonly principalKey: Access.PrincipalKey | null;
   readonly now: M.Timestamp;
+  /**
+   * Created as a swarm server: the board starts switched on. Its channel needs a creator, so the
+   * first create_tasks call (or the person switching the board on) creates it.
+   */
+  readonly board?: boolean;
+  /** The swarm server's starting claim cap (`board_settings.claim_cap`); absent or null is none. */
+  readonly claimCap?: number | null;
 }
 const hasSchema = (storage: DurableObjectStorage) =>
   storage.sql
@@ -480,7 +591,8 @@ export const initialize = Effect.fn("Sqlite.initialize")(function* (
   return yield* Effect.try({
     try: () =>
       storage.transactionSync(() => {
-        if (!hasSchema(storage)) {
+        const fresh = !hasSchema(storage);
+        if (fresh) {
           storage.sql.exec(migration);
           storage.sql.exec(
             "INSERT INTO server(singleton,id,name,created_at) VALUES(1,?,?,?)",
@@ -507,6 +619,12 @@ export const initialize = Effect.fn("Sqlite.initialize")(function* (
         }
         if (upgradeSchema(storage, seed.now) !== seed.serverId)
           throw new Error("Configured server identity does not match stored server");
+        if (fresh && seed.board === true)
+          storage.sql.exec(
+            "INSERT INTO board_settings(singleton,enabled,channel_id,claim_cap,changed_at) VALUES(1,1,NULL,?,?)",
+            seed.claimCap ?? null,
+            epoch(seed.now),
+          );
       }),
     catch: () =>
       unavailable("initialize: check configuration, migration version, and database integrity"),
@@ -532,10 +650,24 @@ export const resolveAccess = Effect.fn("Sqlite.resolveAccess")(function* (
           .toArray().length === 0
       )
         return null;
+      // An invited agent's key arrives as its hash (Access.invitedKey). It resolves to its own
+      // principal only while its one participant is not removed: a removed agent's key stops at once.
+      const hash = Access.invitedKeyHash(principalKey);
+      const principal =
+        hash === null
+          ? principalKey
+          : (storage.sql
+              .exec<{ id: string }>(
+                "SELECT i.id FROM invited_agents i WHERE i.key_hash=? AND NOT EXISTS (SELECT 1 FROM participant_removals r WHERE r.participant_id=i.participant_id)",
+                hash,
+              )
+              .toArray()
+              .map((row) => Access.invitedPrincipal(row.id))[0] ?? null);
+      if (principal === null) return null;
       const rows = storage.sql
         .exec(
           "SELECT s.id AS serverId,g.id AS grantId,g.principal_key AS principalKey FROM server s JOIN server_grants g ON g.principal_key=? AND g.revoked_at IS NULL",
-          principalKey,
+          principal,
         )
         .toArray();
       return Schema.decodeUnknownSync(Schema.Array(Access.AccessContext))(rows)[0] ?? null;
@@ -594,6 +726,35 @@ export const applyAccess = Effect.fn("Sqlite.applyAccess")(function* (
         );
       }),
     catch: () => unavailable("applyAccess"),
+  });
+});
+
+/**
+ * Take the server's new name from the platform directory. A revision no newer than the one held
+ * changes nothing, so deliveries may repeat or arrive out of order. A server not yet initialized
+ * has nothing to rename: provisioning stores the directory's current name.
+ */
+export const renameServer = Effect.fn("Sqlite.renameServer")(function* (
+  storage: DurableObjectStorage,
+  change: Platform.ServerName,
+) {
+  yield* Effect.try({
+    try: () =>
+      storage.transactionSync(() => {
+        if (!hasSchema(storage)) return;
+        const server = storage.sql.exec("SELECT id FROM server").one();
+        if (server.id !== change.serverId) throw new Error("Wrong server binding");
+        const held = storage.sql
+          .exec<{ revision: number }>("SELECT revision FROM server_name_revision WHERE singleton=1")
+          .toArray()[0];
+        if (held !== undefined && held.revision >= change.revision) return;
+        storage.sql.exec("UPDATE server SET name=? WHERE singleton=1", change.name);
+        storage.sql.exec(
+          "INSERT INTO server_name_revision(singleton,revision) VALUES(1,?) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision",
+          change.revision,
+        );
+      }),
+    catch: () => unavailable("renameServer"),
   });
 });
 
@@ -679,6 +840,28 @@ export function layer(storage: DurableObjectStorage) {
       const { grantId, requestKey, ...item } = row;
       return { item, grantId, requestKey };
     };
+    /**
+     * Take `count` numbers from the messages AUTOINCREMENT sequence and return the last; the range is
+     * `last - count + 1 … last`. Renames and task events number themselves this way, so one
+     * get_updates checkpoint orders them with messages, and the next message is numbered after
+     * them. sqlite_sequence has no row before the first message.
+     */
+    const allocateSequence = Effect.fnUntraced(function* (count: number) {
+      yield* execute(
+        "INSERT INTO sqlite_sequence(name,seq) SELECT 'messages',0 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='messages')",
+      );
+      const allocated = yield* one(
+        Schema.Struct({ seq: M.Count }),
+        `UPDATE sqlite_sequence SET seq=MAX(seq,
+           COALESCE((SELECT seq FROM messages ORDER BY seq DESC LIMIT 1),0),
+           COALESCE((SELECT seq FROM participant_renames ORDER BY seq DESC LIMIT 1),0),
+           COALESCE((SELECT seq FROM task_events ORDER BY seq DESC LIMIT 1),0))+?
+         WHERE name='messages' RETURNING seq`,
+        [count],
+      );
+      if (allocated === null) return yield* Effect.die("The message sequence is missing");
+      return allocated.seq;
+    });
     const participant = (id: M.ParticipantId) =>
       one(participantRow, `SELECT ${participantColumns} FROM participants WHERE id=?`, [id]);
     const channel = (id: M.ConversationId) =>
@@ -686,11 +869,19 @@ export function layer(storage: DurableObjectStorage) {
         id,
       ]);
     const session: Persistence.Session = {
+      board: Board.make({ execute, all, one, allocateSequence }),
+      memory: Memory.make({ execute, all, one }),
+      // The head is the sequence's high-water mark, not the newest stored row: pruning removes
+      // finished tasks' events (and old messages), and a head that fell back would refuse every
+      // checkpoint saved after them. sqlite_sequence never goes down; the rows cover a server
+      // whose sequence row does not exist yet.
       updatesHead: () =>
         one(
           Schema.Struct({ generation: U.Generation, sequence: M.Count }),
-          `SELECT generation,MAX(COALESCE((SELECT seq FROM messages ORDER BY seq DESC LIMIT 1),0),
-           COALESCE((SELECT seq FROM participant_renames ORDER BY seq DESC LIMIT 1),0)) AS sequence
+          `SELECT generation,MAX(COALESCE((SELECT seq FROM sqlite_sequence WHERE name='messages'),0),
+           COALESCE((SELECT seq FROM messages ORDER BY seq DESC LIMIT 1),0),
+           COALESCE((SELECT seq FROM participant_renames ORDER BY seq DESC LIMIT 1),0),
+           COALESCE((SELECT seq FROM task_events ORDER BY seq DESC LIMIT 1),0)) AS sequence
            FROM updates_identity WHERE singleton=1`,
         ).pipe(
           Effect.flatMap((row) =>
@@ -700,10 +891,11 @@ export function layer(storage: DurableObjectStorage) {
       updateCandidates: (selection) => {
         const rule = incoming(selection);
         const mention = mentioned(selection);
+        const thread = threaded(selection);
         return all(
           Schema.Struct({ id: M.MessageId }),
           `SELECT m.id FROM messages m NOT INDEXED CROSS JOIN conversations c ON c.id=m.conversation_id
-          WHERE m.seq>? AND m.seq<=? AND (${rule.sql} OR (m.sender_id<>? AND ${mention.sql}))
+          WHERE m.seq>? AND m.seq<=? AND (${rule.sql} OR (m.sender_id<>? AND (${mention.sql} OR ${thread.sql})))
           ORDER BY m.seq LIMIT ?`,
           [
             selection.boundary,
@@ -711,6 +903,7 @@ export function layer(storage: DurableObjectStorage) {
             ...rule.bindings,
             selection.participantId,
             ...mention.bindings,
+            ...thread.bindings,
             selection.limit,
           ],
         ).pipe(Effect.map((rows) => rows.map((row) => row.id)));
@@ -740,8 +933,44 @@ export function layer(storage: DurableObjectStorage) {
                 ],
               )
             : [];
+        // Task readers also count their thread messages and task events (board.sql's recipient
+        // rows), or, following every task, every event others caused.
+        const tasks = selection.tasks ?? "mine";
+        const threads =
+          tasks === "none"
+            ? []
+            : yield* all(
+                row,
+                `SELECT m.id, m.seq FROM task_message_recipients tr JOIN messages m ON m.seq=tr.seq
+                WHERE tr.participant_id=? AND tr.seq>? ORDER BY tr.seq DESC LIMIT ?`,
+                [selection.participantId, selection.boundary, selection.limit],
+              );
+        const events =
+          tasks === "none"
+            ? []
+            : tasks === "all"
+              ? yield* all(
+                  row,
+                  `SELECT id, seq FROM task_events WHERE seq>? AND (actor_participant_id IS NULL
+                  OR actor_participant_id<>?) ORDER BY seq DESC LIMIT ?`,
+                  [selection.boundary, selection.participantId, selection.limit],
+                )
+              : yield* all(
+                  row,
+                  `SELECT e.id, e.seq FROM task_event_recipients r JOIN task_events e ON e.seq=r.seq
+                  WHERE r.participant_id=? AND r.seq>? ORDER BY r.seq DESC LIMIT ?`,
+                  [selection.participantId, selection.boundary, selection.limit],
+                );
         const seen = new Set(selected.map((item) => item.id));
-        const newest = [...selected, ...mentions.filter((item) => !seen.has(item.id))]
+        const newest = [
+          ...selected,
+          ...[...mentions, ...threads].filter((item) => {
+            if (seen.has(item.id)) return false;
+            seen.add(item.id);
+            return true;
+          }),
+          ...events,
+        ]
           .toSorted((a, b) => b.seq - a.seq)
           .slice(0, selection.limit);
         // Urgent rows are rare and indexed by sequence, so this walks only urgent messages.
@@ -788,7 +1017,27 @@ export function layer(storage: DurableObjectStorage) {
                 [selection.boundary, reader, JSON.stringify(selection.channelIds), selection.limit],
               )
             : [];
-        const waking = new Set([...direct, ...mentions, ...notices].map((item) => item.id));
+        // Task events and thread messages that wake the reader (recipient rows with wakes = 1).
+        const tasks =
+          (selection.tasks ?? "mine") === "none"
+            ? []
+            : [
+                ...(yield* all(
+                  row,
+                  `SELECT e.id FROM task_event_recipients r JOIN task_events e ON e.seq=r.seq
+                  WHERE r.participant_id=? AND r.seq>? AND r.wakes=1 ORDER BY r.seq DESC LIMIT ?`,
+                  [reader, selection.boundary, selection.limit],
+                )),
+                ...(yield* all(
+                  row,
+                  `SELECT m.id FROM task_message_recipients tr JOIN messages m ON m.seq=tr.seq
+                  WHERE tr.participant_id=? AND tr.seq>? AND tr.wakes=1 ORDER BY tr.seq DESC LIMIT ?`,
+                  [reader, selection.boundary, selection.limit],
+                )),
+              ];
+        const waking = new Set(
+          [...direct, ...mentions, ...notices, ...tasks].map((item) => item.id),
+        );
         return Math.min(waking.size, selection.limit);
       }),
       putSignal: (signal) =>
@@ -984,19 +1233,9 @@ export function layer(storage: DurableObjectStorage) {
           [grant, key],
         ),
       addRename: Effect.fn("Sqlite.addRename")(function* (record) {
-        // Take the next message sequence: messages and renames then share one order, and the next
-        // message is numbered after this rename. sqlite_sequence has no row before the first message.
-        yield* execute(
-          "INSERT INTO sqlite_sequence(name,seq) SELECT 'messages',0 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name='messages')",
-        );
-        const allocated = yield* one(
-          Schema.Struct({ seq: M.Count }),
-          `UPDATE sqlite_sequence SET seq=MAX(seq,
-             COALESCE((SELECT seq FROM messages ORDER BY seq DESC LIMIT 1),0),
-             COALESCE((SELECT seq FROM participant_renames ORDER BY seq DESC LIMIT 1),0))+1
-           WHERE name='messages' RETURNING seq`,
-        );
-        if (allocated === null) return yield* Effect.die("The message sequence is missing");
+        // Take the next message sequence: messages, renames and task events then share one order,
+        // and the next message is numbered after this rename.
+        const allocated = { seq: yield* allocateSequence(1) };
         yield* execute(
           `INSERT INTO participant_renames(seq,id,participant_id,previous_name,name,renamed_by_participant_id,created_by_grant_id,request_key,created_at)
            VALUES(?,?,?,?,?,?,?,?,?)`,
@@ -1463,6 +1702,12 @@ export function layer(storage: DurableObjectStorage) {
           notice.kind,
           notice.channelId,
         ]).pipe(Effect.asVoid),
+      addJoinNotice: (message, participantId) =>
+        execute("INSERT INTO join_notices(message_id,seq,participant_id) VALUES(?,?,?)", [
+          message.id,
+          message.sequence,
+          participantId,
+        ]).pipe(Effect.asVoid),
       addMentions: Effect.fn("Sqlite.addMentions")(function* (message, participantIds) {
         for (const [position, participantId] of participantIds.entries())
           yield* execute(
@@ -1474,6 +1719,24 @@ export function layer(storage: DurableObjectStorage) {
         execute("INSERT INTO message_priority(message_id,seq,priority) VALUES(?,?,'urgent')", [
           message.id,
           message.sequence,
+        ]).pipe(Effect.asVoid),
+      addConfirms: Effect.fn("Sqlite.addConfirms")(function* (message, participantIds) {
+        for (const [position, participantId] of participantIds.entries())
+          yield* execute(
+            "INSERT INTO message_confirms(seq,participant_id,position) VALUES(?,?,?)",
+            [message.sequence, participantId, position],
+          );
+      }),
+      markConfirmed: (message, participantId, at) =>
+        execute(
+          "UPDATE message_confirms SET confirmed_at=? WHERE seq=? AND participant_id=? AND confirmed_at IS NULL",
+          [epoch(at), message.sequence, participantId],
+        ).pipe(Effect.asVoid),
+      addConfirmNotice: (message, confirmedId) =>
+        execute("INSERT INTO confirm_notices(message_id,seq,confirmed_message_id) VALUES(?,?,?)", [
+          message.id,
+          message.sequence,
+          confirmedId,
         ]).pipe(Effect.asVoid),
       shares: (boundary, limit) =>
         all(
@@ -1530,3 +1793,175 @@ export function layer(storage: DurableObjectStorage) {
     });
   });
 }
+
+/**
+ * Give an invited agent its one grant (docs/agent-invites.md): the grant's ID is the invited
+ * agent's, under `invited:<id>`. Repeating it changes nothing.
+ */
+export const grantInvited = Effect.fn("Sqlite.grantInvited")(function* (
+  storage: DurableObjectStorage,
+  id: string,
+  at: number,
+) {
+  yield* Effect.try({
+    try: () =>
+      storage.sql.exec(
+        "INSERT INTO server_grants(id,principal_key,created_at,revoked_at) VALUES(?,?,?,NULL) ON CONFLICT(id) DO NOTHING",
+        id,
+        Access.invitedPrincipal(id),
+        at,
+      ),
+    catch: () => unavailable("grantInvited"),
+  });
+});
+
+/**
+ * Record an admitted agent: its one participant, its key's hash and its lineage. Picking the key up
+ * again replaces the hash, so only the newest key works.
+ */
+export const recordInvited = Effect.fn("Sqlite.recordInvited")(function* (
+  storage: DurableObjectStorage,
+  row: {
+    readonly id: string;
+    readonly participantId: M.ParticipantId;
+    readonly keyHash: string;
+    readonly lineage: string;
+    readonly at: number;
+  },
+) {
+  yield* Effect.try({
+    try: () =>
+      storage.sql.exec(
+        "INSERT INTO invited_agents(id,participant_id,key_hash,lineage,admitted_at) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET key_hash=excluded.key_hash",
+        row.id,
+        row.participantId,
+        row.keyHash,
+        row.lineage,
+        row.at,
+      ),
+    catch: () => unavailable("recordInvited"),
+  });
+});
+
+/** Invited agents' lineage JSON by participant, for the participants listed. */
+/** The name and ID an invite chain shows once the person it began with deleted their account. */
+export const deletedOrigin = { userId: "deleted", name: "Deleted person" } as const;
+/** Invited agents whose chain began with this person stop naming them. */
+export const forgetInviteOrigin = Effect.fn("Sqlite.forgetInviteOrigin")(function* (
+  storage: DurableObjectStorage,
+  userId: string,
+) {
+  yield* Effect.try({
+    try: () =>
+      storage.sql.exec(
+        "UPDATE invited_agents SET lineage=json_set(lineage,'$.origin',?,'$.originUserId',?) WHERE json_extract(lineage,'$.originUserId')=?",
+        deletedOrigin.name,
+        deletedOrigin.userId,
+        userId,
+      ),
+    catch: () => unavailable("forgetInviteOrigin"),
+  });
+});
+/** Whether a participant on the server already has this name (any case), removed ones included. */
+export const nameTaken = Effect.fn("Sqlite.nameTaken")(function* (
+  storage: DurableObjectStorage,
+  name: string,
+) {
+  return yield* Effect.try({
+    try: () =>
+      storage.sql.exec("SELECT 1 FROM participants WHERE name=? COLLATE NOCASE", name).toArray()
+        .length > 0,
+    catch: () => unavailable("nameTaken"),
+  });
+});
+/** Whether a participant was removed from the server. */
+export const isRemoved = Effect.fn("Sqlite.isRemoved")(function* (
+  storage: DurableObjectStorage,
+  participantId: string,
+) {
+  return yield* Effect.try({
+    try: () =>
+      storage.sql
+        .exec("SELECT 1 FROM participant_removals WHERE participant_id=?", participantId)
+        .toArray().length > 0,
+    catch: () => unavailable("isRemoved"),
+  });
+});
+/** Whether an invited agent was already admitted (a second pickup rotates its key). */
+export const isAdmitted = Effect.fn("Sqlite.isAdmitted")(function* (
+  storage: DurableObjectStorage,
+  id: string,
+) {
+  return yield* Effect.try({
+    try: () => storage.sql.exec("SELECT 1 FROM invited_agents WHERE id=?", id).toArray().length > 0,
+    catch: () => unavailable("isAdmitted"),
+  });
+});
+/** The agents one agent invited directly that are still on the server. */
+export const invitedBy = Effect.fn("Sqlite.invitedBy")(function* (
+  storage: DurableObjectStorage,
+  participantId: string,
+) {
+  return yield* Effect.try({
+    try: () =>
+      storage.sql
+        .exec<{ participant_id: string }>(
+          `SELECT i.participant_id FROM invited_agents i
+           WHERE json_extract(i.lineage,'$.invitedBy.participantId')=?
+           AND NOT EXISTS (SELECT 1 FROM participant_removals r WHERE r.participant_id=i.participant_id)
+           ORDER BY i.admitted_at`,
+          participantId,
+        )
+        .toArray()
+        .map((row) => M.ParticipantId.make(row.participant_id)),
+    catch: () => unavailable("invitedBy"),
+  });
+});
+export const invitedLineage = Effect.fn("Sqlite.invitedLineage")(function* (
+  storage: DurableObjectStorage,
+) {
+  return yield* Effect.try({
+    try: () =>
+      new Map(
+        storage.sql
+          .exec<{ participant_id: string; lineage: string }>(
+            "SELECT participant_id,lineage FROM invited_agents",
+          )
+          .toArray()
+          .map((row) => [row.participant_id, row.lineage] as const),
+      ),
+    catch: () => unavailable("invitedLineage"),
+  });
+});
+
+/**
+ * The agent making an invite, if the caller may act as it: an agent (not a person's participant),
+ * not removed, registered through the caller's own principal (an invited agent only ever matches
+ * its own participant). Its stored lineage too when it was itself invited.
+ */
+export const inviter = Effect.fn("Sqlite.inviter")(function* (
+  storage: DurableObjectStorage,
+  principalKey: Access.PrincipalKey,
+  participantId: string,
+) {
+  return yield* Effect.try({
+    try: () => {
+      const row = storage.sql
+        .exec<{ id: string; name: string; principal: string | null; lineage: string | null }>(
+          `SELECT p.id,p.name,g.principal_key AS principal,i.lineage FROM participants p
+           LEFT JOIN server_grants g ON g.id=p.created_by_grant_id
+           LEFT JOIN invited_agents i ON i.participant_id=p.id
+           WHERE p.id=? AND p.kind IS NULL
+           AND NOT EXISTS (SELECT 1 FROM participant_removals r WHERE r.participant_id=p.id)`,
+          participantId,
+        )
+        .toArray()[0];
+      if (row === undefined) return null;
+      // Only the agent's own registrant invites as it; an agent with none recorded invites for
+      // nobody (its person invites as themselves instead).
+      const own = row.principal === principalKey;
+      return { id: row.id, name: row.name, own, lineage: row.lineage };
+    },
+    catch: () => unavailable("inviter"),
+  });
+});

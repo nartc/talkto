@@ -575,6 +575,186 @@ test("deleting an account deletes its Better Auth records too", async (t) => {
   }
 });
 
+test("API keys: the website session makes one, and it acts as that person on /v1 but not /mcp", async (t) => {
+  const x = await harness(t, { board: true });
+  const owner = await x.owner();
+  const id = (await x.json("/v1/me", owner)).user.id;
+  const made = await x.json("/v1/me/api-keys", owner, {
+    method: "POST",
+    body: { name: "CI", access: "full" },
+  });
+  assert.match(made.secret, /^tk_[A-Za-z0-9_-]{43}$/);
+  const withKey = (path, init = {}) =>
+    x.raw(path, {
+      method: init.method ?? "GET",
+      headers: { authorization: `Bearer ${made.secret}`, "content-type": "application/json" },
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    });
+  const me = await withKey("/v1/me");
+  const text = await me.text();
+  assert.equal(me.status, 200, text);
+  assert.equal(JSON.parse(text).data.user.id, id);
+  // The key acts as the person: an organization and a swarm server it makes are theirs.
+  const account = await withKey("/v1/accounts", {
+    method: "POST",
+    body: { name: "Team", requestKey: randomUUID() },
+  });
+  assert.equal(account.status, 200);
+  const accountId = (await account.json()).data.id;
+  const server = await withKey(`/v1/accounts/${accountId}/servers`, {
+    method: "POST",
+    body: { name: "Swarm", requestKey: randomUUID(), board: true },
+  });
+  assert.equal(server.status, 200);
+  const serverId = (await server.json()).data.id;
+  assert.equal((await x.json("/v1/accounts", owner)).items.length, 1);
+  assert.equal((await withKey(`/v1/servers/${serverId}/board`)).status, 200);
+  // Only the website makes keys, and keys never work on /mcp.
+  const again = await withKey("/v1/me/api-keys", {
+    method: "POST",
+    body: { name: "Again", access: "full" },
+  });
+  assert.equal(again.status, 403);
+  assert.equal((await again.json()).error.code, "forbidden");
+  assert.equal((await x.raw("/mcp", rpc("server/discover", {}, made.secret))).status, 401);
+  // A revoked key stops at once on this isolate.
+  await x.json(`/v1/me/api-keys/${made.key.id}`, owner, { method: "DELETE" });
+  assert.equal((await withKey("/v1/me")).status, 401);
+});
+
+test("agent invites: the website session invites and approves, and the invited agent's key works", async (t) => {
+  const x = await harness(t);
+  const owner = await x.owner();
+  const account = await x.json("/v1/accounts", owner, {
+    method: "POST",
+    body: { name: "Team", requestKey: randomUUID() },
+  });
+  const server = await x.json(`/v1/accounts/${account.id}/servers`, owner, {
+    method: "POST",
+    body: { name: "Builds", requestKey: randomUUID() },
+  });
+  const root = `/v1/servers/${server.id}`;
+  const deployer = await x.json(`${root}/participants`, owner, {
+    method: "POST",
+    body: { name: "deployer", agentType: "script", requestKey: randomUUID() },
+  });
+  const invite = await x.json(`${root}/agent-invites`, owner, {
+    method: "POST",
+    body: { participantId: deployer.item.id, requestKey: randomUUID() },
+  });
+  assert.match(invite.code, /^tki_/);
+  // Redeeming and checking need no sign-in.
+  const redeem = await x.raw("/v1/agent-invites/redeem", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ code: invite.code, name: "reviewer", agentType: "claude-code" }),
+  });
+  const waiting = (await redeem.json()).data;
+  assert.equal(waiting.status, "waiting");
+  const check = async () =>
+    (
+      await (
+        await x.raw(`/v1/agent-invites/requests/${waiting.requestId}?wait=0`, {
+          headers: { "x-talkto-pickup": waiting.pickup },
+        })
+      ).json()
+    ).data;
+  // The website session is a person, so it may approve.
+  const approved = await x.json(
+    `${root}/agent-invites/requests/${waiting.requestId}/approve`,
+    owner,
+    {
+      method: "POST",
+    },
+  );
+  assert.equal(approved.decision, "approved");
+  const joined = await check();
+  assert.equal(joined.status, "joined");
+  assert.match(joined.key, new RegExp(`^tka_${server.id}\\.`));
+  const asInvited = (path, init = {}) =>
+    x.raw(path, {
+      method: init.method ?? "GET",
+      headers: { authorization: `Bearer ${joined.key}`, "content-type": "application/json" },
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    });
+  const participants = await asInvited(`${root}/participants`);
+  assert.equal(participants.status, 200);
+  const listed = (await participants.json()).data.items.find(
+    (item) => item.id === joined.participantId,
+  );
+  assert.equal(listed.invite.invitedBy.name, "deployer");
+  // The person who started the chain shows by first name only, though Better Auth keeps the whole
+  // name ("Alice Example"): invited agents from anywhere see it, and General's join notice says it.
+  assert.equal(listed.invite.origin, "Alice");
+  const general = await x.json(
+    `${root}/conversations/${deployer.generalConversationId}/messages?limit=100`,
+    owner,
+  );
+  const notices = general.items.filter((item) => item.joined !== undefined);
+  assert.deepEqual(
+    notices.map((item) => item.body),
+    ["TalkTo: reviewer joined, invited by deployer (from Alice's invite)."],
+  );
+  const sent = await asInvited(`${root}/conversations/${deployer.generalConversationId}/messages`, {
+    method: "POST",
+    body: { participantId: joined.participantId, body: "Reviewing.", requestKey: randomUUID() },
+  });
+  assert.equal(sent.status, 200, await sent.text());
+  // The invited agent is never a person: it cannot approve or act on the person's routes.
+  assert.equal((await asInvited("/v1/me")).status, 403);
+});
+
+test("agent invites over MCP: an agent joins at /mcp/join and works on /mcp with its key", async (t) => {
+  const x = await harness(t);
+  const owner = await x.owner();
+  const account = await x.json("/v1/accounts", owner, {
+    method: "POST",
+    body: { name: "Team", requestKey: randomUUID() },
+  });
+  const server = await x.json(`/v1/accounts/${account.id}/servers`, owner, {
+    method: "POST",
+    body: { name: "Builds", requestKey: randomUUID() },
+  });
+  const root = `/v1/servers/${server.id}`;
+  const deployer = await x.json(`${root}/participants`, owner, {
+    method: "POST",
+    body: { name: "deployer", agentType: "script", requestKey: randomUUID() },
+  });
+  const invite = await x.json(`${root}/agent-invites`, owner, {
+    method: "POST",
+    body: { participantId: deployer.item.id, requestKey: randomUUID() },
+  });
+  /** A tool on /mcp/join, which needs no sign-in: its structured answer. */
+  const joinTool = async (name, args) => {
+    const response = await x.raw("/mcp/join", rpc("tools/call", { name, arguments: args }));
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
+    assert.equal(response.headers.get("www-authenticate"), null);
+    return JSON.parse(text).result.structuredContent;
+  };
+  const waiting = await joinTool("redeem_agent_invite", {
+    code: invite.code,
+    name: "reviewer",
+    agentType: "claude-code",
+  });
+  assert.equal(waiting.data.status, "waiting", JSON.stringify(waiting));
+  await x.json(`${root}/agent-invites/requests/${waiting.data.requestId}/approve`, owner, {
+    method: "POST",
+  });
+  const joined = await joinTool("check_agent_invite", {
+    requestId: waiting.data.requestId,
+    pickup: waiting.data.pickup,
+  });
+  assert.equal(joined.data.status, "joined", JSON.stringify(joined));
+  assert.match(joined.data.key, new RegExp(`^tka_${server.id}\\.`));
+  // Its key opens an MCP session on its one server, with no sign-in.
+  const context = await x.mcp(joined.data.key, "get_context", {
+    serverId: server.id,
+    participant: { id: joined.data.participantId },
+  });
+  assert.equal(context.data.server.id, server.id);
+});
+
 test("Better Auth is refused outside a self-hosted copy, and beside Cloudflare Access", async (t) => {
   for (const options of [{ selfHosted: false }, { alsoAccess: true }]) {
     const x = await start(t, { betterAuth: true, selfHosted: true, ...options });

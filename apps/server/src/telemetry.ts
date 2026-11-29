@@ -1,6 +1,7 @@
 import * as Sentry from "@sentry/cloudflare";
 import { Predicate, Schema } from "effect";
 import { ProviderFailure } from "./billing/model.js";
+import { runtimeFlags, stepOf, type RuntimeFlags, type Step } from "./failure-log.js";
 import { sample } from "@talkto/telemetry/sampling";
 import {
   dataCollection,
@@ -67,6 +68,7 @@ export type Stage =
   | "share"
   | "guests"
   | "files"
+  | "memory"
   | "mcp";
 
 const Operation = Schema.String.check(Schema.isPattern(/^[A-Za-z][A-Za-z0-9_.]{0,100}$/));
@@ -117,15 +119,79 @@ function runtimeKind(error: Error | undefined): string | undefined {
   return undefined;
 }
 
-/** The failure class of an error, or of the provider error kept behind it with `withCause`. */
+/**
+ * The fixed failure class of a provider rejection, for a store's safe failure to carry as its
+ * own `failureKind`. Never the rejection's message.
+ */
+export function rejectionKind(cause: unknown): string | undefined {
+  return Predicate.isError(cause) ? runtimeKind(cause) : undefined;
+}
+
+/** A failure class a safe failure carries itself: one fixed lower-case word. */
+const CarriedKind = Schema.Struct({
+  failureKind: Schema.String.check(Schema.isPattern(/^[a-z][a-z0-9_]{0,40}$/)),
+});
+
+/**
+ * An error and the errors kept behind it with `withCause`, nearest first: a public failure, the
+ * store's safe failure behind it, and the provider rejection behind that.
+ */
+function chain(error: Error | undefined): ReadonlyArray<Error> {
+  const links: Array<Error> = [];
+  for (let link = error; link !== undefined && links.length < 3; link = causes.get(link))
+    links.push(link);
+  return links;
+}
+
+/** The nearest failure class along an error's chain: one carried, or named from the runtime's. */
 function failureKind(error: Error | undefined): string | undefined {
-  const cause = error === undefined ? undefined : causes.get(error);
-  return runtimeKind(error) ?? runtimeKind(cause);
+  for (const link of chain(error)) {
+    const carried = Schema.decodeUnknownOption(CarriedKind)(link);
+    const kind = carried._tag === "Some" ? carried.value.failureKind : runtimeKind(link);
+    if (kind !== undefined) return kind;
+  }
+  return undefined;
+}
+
+/** Cloudflare's runtime flags, each its own tag, and the server-object call step that failed. */
+interface RuntimeTags {
+  "talkto.cf_retryable"?: "true" | "false";
+  "talkto.cf_overloaded"?: "true" | "false";
+  "talkto.cf_remote"?: "true" | "false";
+  "talkto.step"?: Step;
+}
+const runtimeTagNames = [
+  "talkto.cf_retryable",
+  "talkto.cf_overloaded",
+  "talkto.cf_remote",
+  "talkto.step",
+] as const;
+const flagTag = (value: boolean) => (value ? "true" : "false");
+
+/**
+ * The flags Cloudflare set on an error, or on the errors kept behind it with `withCause` (the
+ * nearest wins), which `failure_kind` reports only one of, and the step `atStep` recorded.
+ * Booleans and fixed words only, never the message.
+ */
+function runtimeTags(error: Error | undefined): RuntimeTags {
+  const tags: RuntimeTags = {};
+  if (error === undefined) return tags;
+  const { retryable, overloaded, remote } = chain(error).reduceRight<RuntimeFlags>(
+    (flags, link) => ({ ...flags, ...runtimeFlags(link) }),
+    {},
+  );
+  if (retryable !== undefined) tags["talkto.cf_retryable"] = flagTag(retryable);
+  if (overloaded !== undefined) tags["talkto.cf_overloaded"] = flagTag(overloaded);
+  if (remote !== undefined) tags["talkto.cf_remote"] = flagTag(remote);
+  const step = stepOf(error);
+  if (step !== null) tags["talkto.step"] = step;
+  return tags;
 }
 
 /**
  * Give every exception the SDK captures on its own (Durable Object fetch, RPC and alarm handlers,
- * the cron) the same safe tags `failure` sets: the failing operation and the runtime failure class.
+ * the cron) the same safe tags `failure` sets: the failing operation, the runtime failure class,
+ * Cloudflare's runtime flags and the failed step.
  */
 function annotate(event: Sentry.ErrorEvent, hint: Sentry.EventHint): Sentry.ErrorEvent {
   const tags = { ...event.tags };
@@ -134,11 +200,15 @@ function annotate(event: Sentry.ErrorEvent, hint: Sentry.EventHint): Sentry.Erro
   );
   if (tags["talkto.operation"] === undefined && operation._tag === "Some")
     tags["talkto.operation"] = operation.value.operation;
-  const kind = failureKind(
-    Predicate.isError(hint.originalException) ? hint.originalException : undefined,
-  );
+  const error = Predicate.isError(hint.originalException) ? hint.originalException : undefined;
+  const kind = failureKind(error);
   if (tags["talkto.failure_kind"] === undefined && kind !== undefined)
     tags["talkto.failure_kind"] = kind;
+  const runtime = runtimeTags(error);
+  for (const name of runtimeTagNames) {
+    const value = runtime[name];
+    if (tags[name] === undefined && value !== undefined) tags[name] = value;
+  }
   event.tags = tags;
   return event;
 }
@@ -189,7 +259,7 @@ export function monitored<E>(handler: ExportedHandler<E>): ExportedHandler<E> {
   return wrapped;
 }
 
-interface FailureTags {
+interface FailureTags extends RuntimeTags {
   readonly "talkto.code": string;
   readonly "talkto.request_id": string;
   "talkto.operation"?: string;
@@ -236,13 +306,18 @@ export function failure(
       "billing_unavailable",
       "sending_unavailable",
       "files_unavailable",
+      "memory_unavailable",
       "email_unavailable",
     ].includes(code)
   )
     return;
   const carried = Schema.decodeUnknownOption(Schema.Struct({ operation: Operation }))(error);
   const named = Schema.decodeUnknownOption(Operation)(operation);
-  const tags: FailureTags = { "talkto.code": code, "talkto.request_id": requestId };
+  const tags: FailureTags = {
+    "talkto.code": code,
+    "talkto.request_id": requestId,
+    ...runtimeTags(error),
+  };
   if (stage !== undefined) tags["talkto.stage"] = stage;
   if (carried._tag === "Some") tags["talkto.operation"] = carried.value.operation;
   else if (named._tag === "Some") tags["talkto.operation"] = named.value;
@@ -353,6 +428,113 @@ export function stuckReader(plugin: string | null, polls: number) {
   });
 }
 
+/** Thrown nowhere: names the Sentry issue for a memory store call that failed. */
+class MemoryStoreFailed extends Error {
+  override readonly name = "MemoryStoreFailed";
+}
+const StoreTag = Schema.String.check(Schema.isPattern(/^[a-zA-Z0-9_.: -]{1,120}$/));
+const storeTag = (value: string | number | undefined | null) =>
+  value === undefined || value === null
+    ? "none"
+    : Schema.is(StoreTag)(String(value))
+      ? String(value)
+      : "unsafe";
+
+/**
+ * Report one failed call to the memory store (Cloudflare Artifacts) with the step that made it
+ * ("seed push", "read file"), the store's operation, and the provider's code, HTTP status and
+ * message as memory/model.ts `safeDetail` cut them: never a token, a URL or a repository name.
+ */
+export function memoryStore(
+  step: string,
+  failure: {
+    readonly operation: string;
+    readonly code?: string | null;
+    readonly status?: number;
+    readonly detail?: string;
+  },
+) {
+  Sentry.captureException(new MemoryStoreFailed("A memory store call failed"), {
+    level: "error",
+    fingerprint: ["talkto-memory-store", storeTag(step), storeTag(failure.operation)],
+    tags: {
+      "talkto.code": "memory_store_failed",
+      "talkto.operation": `memory.${storeTag(failure.operation)}`,
+      "talkto.memory_step": storeTag(step),
+      "talkto.provider_code": storeTag(failure.code),
+      "talkto.provider_status": storeTag(failure.status),
+      "talkto.provider_message": storeTag(failure.detail),
+    },
+  });
+}
+
+/** Thrown nowhere: names the Sentry issue for a get_updates watch that failed to open. */
+class WatchFallback extends Error {
+  override readonly name = "WatchFallback";
+}
+
+/**
+ * Report a waiting get_updates whose watch failed to open, so the call polled instead of failing.
+ * A warning: the caller still got its answer. Tags carry the runtime flags and step only.
+ */
+export function watchFallback(cause: unknown) {
+  const error = new WatchFallback("A get_updates watch failed to open");
+  Sentry.captureException(error, {
+    level: "warning",
+    fingerprint: ["talkto-watch-fallback"],
+    tags: {
+      "talkto.code": "watch_fallback",
+      "talkto.operation": "TalkTo.getUpdates",
+      ...runtimeTags(Predicate.isError(cause) ? cause : undefined),
+      "talkto.step": "watch",
+    },
+  });
+}
+
+/** Thrown nowhere: names the Sentry issue for a read the server object could not answer: overloaded, or failing transiently twice. */
+class ReadUnavailable extends Error {
+  override readonly name = "ReadUnavailable";
+}
+
+/**
+ * Report a read the server object could not answer: overloaded, or failing transiently twice
+ * (read-retry.ts), at its invoke or its watch's open (`step`). A warning: the agent was told to
+ * call again, and nothing was lost. Tags carry the tool, step and runtime flags only.
+ */
+export function readUnavailable(cause: unknown, tool: string, step: "invoke" | "watch" = "invoke") {
+  Sentry.captureException(new ReadUnavailable("A read was briefly unavailable"), {
+    level: "warning",
+    fingerprint: ["talkto-read-unavailable"],
+    tags: {
+      "talkto.code": "storage_unavailable",
+      "talkto.operation": `mcp.${tool}`,
+      ...runtimeTags(Predicate.isError(cause) ? cause : undefined),
+      "talkto.step": step,
+    },
+  });
+}
+
+/** Thrown nowhere: names the Sentry issue for an agent operation acting as another person's agent. */
+class AgentNotOwned extends Error {
+  override readonly name = "AgentNotOwned";
+}
+
+/**
+ * Report, in watch mode, an agent operation that acted as an agent another person's access
+ * registered: enforce mode refuses it. A warning, since the call went ahead. Tags carry the
+ * operation only, never a participant, person, server or message; the caller limits repeats.
+ */
+export function agentNotOwned(operation: string) {
+  Sentry.captureException(new AgentNotOwned("An agent operation acted as another person's agent"), {
+    level: "warning",
+    fingerprint: ["talkto-agent-not-owned"],
+    tags: {
+      "talkto.code": "agent_not_owned",
+      "talkto.operation": Schema.is(Operation)(operation) ? operation : "unknown",
+    },
+  });
+}
+
 /** What failed in the MCP adapter itself: a thrown invocation or a reply that broke its contract. */
 export interface ToolFault {
   readonly cause: unknown;
@@ -362,6 +544,7 @@ export interface ToolFault {
 const applicationReported = new Set([
   "storage_unavailable",
   "files_unavailable",
+  "memory_unavailable",
   "sending_unavailable",
 ]);
 
