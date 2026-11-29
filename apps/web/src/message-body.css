@@ -4,7 +4,8 @@
   overflow-wrap: anywhere;
   min-width: 0;
 }
-.message-body :is(p, ul, ol, blockquote, pre, table, hr, footer) {
+.message-body :is(p, ul, ol, blockquote, pre, table, hr, footer),
+.message-code-block {
   max-width: none;
   margin: 0 0 0.6em;
 }
@@ -38,6 +39,29 @@
   overflow-x: auto;
   padding: 8px 12px;
   border: 1px solid var(--subtle-line, var(--line));
+}
+.message-code-tools {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-inline: 8px;
+  border: 1px solid var(--subtle-line, var(--line));
+  border-bottom: 0;
+  color: var(--muted);
+  font: 12px/1.4 var(--sans);
+}
+.message-code-tools button {
+  padding-inline: 8px;
+  min-height: 32px;
+}
+@media (any-pointer: coarse) {
+  .message-code-tools button {
+    min-height: 44px;
+  }
+}
+.message-code-block > pre {
+  margin: 0;
 }
 .message-body pre code {
   padding: 0;

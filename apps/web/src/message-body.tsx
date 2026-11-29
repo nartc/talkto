@@ -1,5 +1,6 @@
 import { memo, type ReactNode } from "react";
 import { compiler, RuleType, type MarkdownToJSX } from "markdown-to-jsx/react";
+import { CopyNowButton, useCopy } from "./copy-now.js";
 import "./message-body.css";
 
 const linkSchemes = new Set(["http:", "https:", "mailto:"]);
@@ -38,6 +39,31 @@ function MessageNote({ children }: { readonly children?: ReactNode }) {
   return <p className="message-note">{children}</p>;
 }
 
+function MessageCodeBlock({
+  text,
+  children,
+}: {
+  readonly text: string;
+  readonly children: ReactNode;
+}) {
+  const copier = useCopy(text);
+  return (
+    <div className="message-code-block">
+      <div className="message-code-tools">
+        <span role="status" className={copier.state === "refused" ? undefined : "sr-only"}>
+          {copier.state === "refused"
+            ? "Select the code and choose Copy."
+            : copier.flash
+              ? "Code copied."
+              : ""}
+        </span>
+        <CopyNowButton copier={copier} ready label="Copy code" className="text-button" />
+      </div>
+      {children}
+    </div>
+  );
+}
+
 const options: MarkdownToJSX.Options = {
   // Raw HTML stays visible as text; nothing in a message becomes markup it did not write as Markdown.
   disableParsingRawHTML: true,
@@ -56,6 +82,12 @@ const options: MarkdownToJSX.Options = {
     div: MessageNote,
   },
   renderRule: (next, node, _children, state) => {
+    if (node.type === RuleType.codeBlock)
+      return (
+        <MessageCodeBlock key={state.key} text={node.text}>
+          {next()}
+        </MessageCodeBlock>
+      );
     // Remote images would load third-party content on read; show them as links instead.
     if (node.type === RuleType.image)
       return (

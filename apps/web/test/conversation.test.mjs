@@ -115,11 +115,22 @@ test("message Markdown renders a safe subset as elements, never raw HTML or unsa
         "at async /workspace/talkto/node_modules/.pnpm/effect@4.0.0/node_modules/effect/dist/core.js:1284:12",
         "Upgrade pkg@1.2.3 next. <ops@example.com> [Write to us](mailto:team@example.com) <mailto:help@example.com>",
         "at load (https://cdn.example.com/app.js:1:2) and (https://x.io/p).",
+        "```sh\nprintf '雪 & <ok>'\n  echo done\n```",
+        "```\nsecond block\n```",
       ].join("\n\n"),
     }),
   );
   assert.ok(html.includes("<strong>bold</strong>"));
   assert.ok(html.includes("<code>code</code>"));
+  assert.equal(
+    (html.match(/>Copy code<\/button>/g) ?? []).length,
+    2,
+    "one button per block, none for inline code",
+  );
+  assert.match(
+    html,
+    /<pre><code[^>]*>printf &#x27;雪 &amp; &lt;ok&gt;&#x27;\n  echo done<\/code><\/pre>/,
+  );
   assert.ok(
     html.includes(
       '<a href="https://example.com/run" target="_blank" rel="noopener noreferrer">run</a>',

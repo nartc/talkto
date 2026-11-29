@@ -118,7 +118,7 @@
   margin-bottom: 12px;
 }
 .ops-outbox p {
-  max-width: 72ch;
+  max-width: none;
   margin: 0;
   white-space: pre-wrap;
   overflow-wrap: anywhere;

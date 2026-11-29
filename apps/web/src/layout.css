@@ -497,7 +497,6 @@
   font: 12px/1.5 var(--mono);
 }
 :root[data-surface="dashboard"] .ops-dialogue-body {
-  max-width: 72ch;
   font: 15px/1.6 var(--sans);
 }
 :root[data-surface="dashboard"] .ops-dialogue-day {

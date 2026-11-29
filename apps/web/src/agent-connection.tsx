@@ -6,17 +6,16 @@ import { input, request } from "./api.js";
 import { Dialog, Notice } from "./components.js";
 import { useHuman, useServices } from "./session.js";
 import { agentPrompt } from "./agent-prompt.js";
+import { CopyNowButton, useCopy } from "./copy-now.js";
 import { agentsIndexUrl, type AgentGuideId } from "./landing-parts.js";
 import {
   AgentGrid,
-  CopyNowButton,
   findGuide,
   guideAgentType,
   JoinStep,
   asksSameMachine,
   markInstalled,
   SameMachine,
-  useCopy,
   type Guide,
 } from "./agent-flow.js";
 import { toolName, Walkthrough } from "./agent-walkthrough.js";
