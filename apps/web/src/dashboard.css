@@ -742,9 +742,16 @@ body[data-surface="dashboard"] .public-sample-note {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   border-top: 1px solid var(--subtle-line);
   border-left: 1px solid var(--subtle-line);
-  background: var(--surface);
 }
+/* Two cards a row while the server menu leaves the page under about 900px, so names don't break. */
+@media (min-width: 960px) and (max-width: 1199px) {
+  .ops-registry {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+/* Each card carries the surface, so a short last row leaves the page, not an empty white cell. */
 .ops-registry-agent {
+  background: var(--surface);
   display: flex;
   gap: 12px;
   min-height: 72px;
@@ -1291,4 +1298,9 @@ body[data-surface="dashboard"] .public-sample-note {
     padding-block: 15px;
     margin-block: -15px;
   }
+}
+/* The agents grid is cards on the page: the shared panel rule paints it white, which left an
+   empty white cell after a short last row. */
+:root[data-surface="dashboard"] .ops-registry.ops-registry {
+  background: transparent;
 }

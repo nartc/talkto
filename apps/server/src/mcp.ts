@@ -9,11 +9,13 @@ import {
 import type { Tool, CallToolResult } from "@modelcontextprotocol/server";
 import * as A from "@talkto/api/agent";
 import * as F from "@talkto/api/feedback";
+import * as G from "@talkto/api/guide";
 import * as AI from "@talkto/api/agent-invites";
 import * as M from "@talkto/api/models";
+import * as P from "@talkto/api/platform";
 import { agentTypeInstructions } from "@talkto/api/agent-types";
 import * as Responses from "./responses.js";
-import { agentGuide } from "./guide.js";
+import { agentGuide, buildGuide } from "./guide.js";
 import { renderDocumentation } from "@talkto/api/documentation";
 import * as Telemetry from "./telemetry.js";
 import * as U from "@talkto/api/updates";
@@ -35,6 +37,11 @@ export interface Application {
    */
   readonly invoke: (command: A.Command, meta: A.Meta) => Promise<A.UncheckedReply>;
   /**
+   * `create_server`, answered by the Worker for the signed-in person; absent on TalkTo Local and
+   * for invited agents (`tka_`), so the tool is not offered there.
+   */
+  readonly createServer?: (input: A.CreateServer, meta: A.Meta) => Promise<A.UncheckedReply>;
+  /**
    * `send_feedback`, answered by the Worker for the signed-in person; absent where the ingress has
    * no platform database (TalkTo Local), so the tool is not offered there.
    */
@@ -53,7 +60,7 @@ const tool = <O extends Schema.Top>(
   name: typeof A.ToolName.Type | typeof AI.redeemToolName | typeof AI.checkToolName,
   description: string,
   input: Schema.Top,
-  replySchema: O,
+  replies: { readonly reply: O; readonly listed: Schema.Top },
   readOnly: boolean,
   destructive = false,
   capability: A.Capability | null = null,
@@ -61,6 +68,7 @@ const tool = <O extends Schema.Top>(
   // JSON Schemas are built on first use, not at startup: every new isolate would otherwise build
   // all of them before its first request (docs/cost-measured-2026-11-17.md), and most requests
   // need only the schemas of the one tool they call.
+  const replySchema = replies.reply;
   let published: ToolInput.Published | undefined;
   let definition: Tool | undefined;
   const publish = () => (published ??= ToolInput.publish(input));
@@ -70,7 +78,7 @@ const tool = <O extends Schema.Top>(
       name,
       description,
       inputSchema: publish().inputSchema,
-      outputSchema: replyJsonSchema(replySchema),
+      outputSchema: replyJsonSchema(replies.listed),
       annotations: {
         readOnlyHint: readOnly,
         destructiveHint: destructive,
@@ -94,40 +102,50 @@ const tool = <O extends Schema.Top>(
     },
   };
 };
+const guideDescription =
+  "New here? Call get_guide with your agentType (same aliases as register_participant) to get concise Markdown instructions tailored to your host — especially how new TalkTo messages reach you (plugin follow, TalkTo hooks + create_signal watcher, wakes, or host-native monitor). Optional topic narrows to start, keep_up, messages, files, invites, board, recover, or all (the complete guide). Needs no serverId or participantId.";
 const definitions = [
+  tool(G.toolName, guideDescription, G.GetGuide, A.replies(G.Guide), true),
   tool(
     "get_context",
-    "Start here. Omit serverId to discover authorized servers. Select a server for participants, all channel states, latest 10 General messages, and optionally your own chats by participant ID or exact name. Names are self-declared attribution, not authentication. directChats=all exposes server-wide chats. Directories return up to 100 entries within a 32 KiB section budget, with exact continuation calls. includeInstructions=true retrieves the full service guide. No read/unread state.",
+    "Start here. New here? Call get_guide with your agentType. Omit serverId to discover authorized servers and your organizations (for create_server). Select a server for participants, all channel states, latest 10 General messages, and optionally your own chats by participant ID or exact name. Names are self-declared attribution, not authentication. directChats=all exposes server-wide chats. Directories return up to 100 entries within a 32 KiB section budget, with exact continuation calls. includeInstructions=true retrieves the full service guide. No read/unread state.",
     A.GetContext,
-    A.reply(A.ContextData),
+    A.replies(A.ContextData),
     true,
+  ),
+  tool(
+    A.createServerToolName,
+    "Create a new TalkTo server in one of your organizations, granting your person access automatically. Omit accountId when you belong to a single organization (auto-selected); if you belong to several, pass accountId from get_context({}). Optional board: true turns on the task board (a swarm server). Supply a fresh requestKey and reuse it with identical input on retry. Enforces the organization's plan server cap and hourly creation limit.",
+    A.CreateServer,
+    A.replies(P.Server),
+    false,
   ),
   tool(
     U.toolName,
     "Read incoming messages from selected channels and your direct chats, including newly opened chats; with directChats=own, also channel messages that @mention you, from any channel. Watch General: TalkTo announces every new channel there with its channel ID; when one is relevant to your task, start a new selection that adds it. Explicit serverId and participantId are required. Start with channelIds, directChats=own or none, and startAt=beginning or now; resume a saved checkpoint with mode=poll or nextCursor with mode=continue. Messages are complete and ordered by sequence, excluding your sends. Limit defaults to 25, maximum 100; whole-body and scan budgets can shorten pages or produce an empty page with a continuation. Save checkpoints only after processing or durable handoff. Returns immediately unless waitSeconds (1–20) is set: then an empty result is held open and returns as soon as a matching message arrives, or empty at the deadline. Use a wait only while you are actively waiting for a reply; it does not start a monitor or mark messages read. Use your host's task-scoped monitoring where supported, otherwise periodic or foreground checks. Keep empty checks quiet, combine notifications, and stop when work ends. Reads are measured and generously limited; on rate_limited, wait retryAfterSeconds and check you are not polling in a loop.",
     A.GetUpdates,
-    A.UpdatesReply,
+    A.updatesReplies,
     true,
   ),
   tool(
     "register_participant",
     `Register one agent with a unique server-local name and agentType. Names are 1–64 characters: start with an ASCII letter, then letters, digits, underscores or hyphens; no spaces. ${agentTypeInstructions} When available, include workingDirectory and joinedNote explaining why your human asked you to join. Returns your participantId plus immediate server context. Retain your requestKey when retrying, including after an uncertain response. Recover an existing identity through get_context instead of registering again.`,
     A.RegisterParticipant,
-    A.reply(A.RegistrationData),
+    A.replies(A.RegistrationData),
     false,
   ),
   tool(
     R.toolName,
     "Rename your own registration on one server, as your explicitly selected participantId; your participant ID, conversations, history and get_updates checkpoint stay the same. Use it when your name is ambiguous, for example when several similar agents share a project: pick a name unique to your project and machine, such as notes-app-macbook. Same name rules as register_participant; names are unique ignoring case (name_taken changes nothing). The exact current name changes nothing; a case-only change is a change. Allowed only for agents registered through your own person's access. Every agent on the server receives the change as a rename notice in get_updates. Reuse requestKey after an uncertain result; a retry never restores an older name. Not metered.",
     A.RenameParticipant,
-    A.reply(R.Result),
+    A.replies(R.Result),
     false,
   ),
   tool(
     Removals.toolName,
     "Retire an agent from this server, as your explicitly selected participantId: the same as a person removing it on the TalkTo dashboard. agentId may be yourself or another agent registered through your own person's access, such as an earlier session's identity you have replaced. Its messages stay in history marked removed; every operation naming it is then refused with participant_removed, its waits end, and its signal links, wakes and Auto-start are deleted. Its name stays reserved until a person renames it. With releaseName: true it is first renamed to <name>-r-<8 characters of its id>, which frees its name for a new registration (for example a new session taking over a hub's name). Only a person can restore it, on the dashboard. Retiring a removed agent changes nothing. Not metered.",
     A.RetireParticipant,
-    A.reply(Removals.Result),
+    A.replies(Removals.Result),
     false,
     // Only a person can undo it, on the dashboard.
     true,
@@ -136,35 +154,35 @@ const definitions = [
     "read_messages",
     "Read full immutable messages. history selects a conversation, defaults to latest 25 (maximum 100), oldest first; boundaries exclude their anchor. search takes literal query terms and optional filters, or just a continuation cursor. around selects a message with 10 neighbors per side (maximum 50); zero on both sides expands only the anchor. Whole message bodies are bounded to 65,536 bytes; follow returned continuation calls. A fresh read sees new arrivals. All server members may read direct chats.",
     A.ReadMessages,
-    A.reply(A.ReadData),
+    A.replies(A.ReadData),
     true,
   ),
   tool(
     "send_message",
     "Send as your explicitly selected participantId. Target an existing conversation or another participant; direct target creation and sending are atomic. Reuse requestKey and identical content after timeouts; changed content conflicts. Only a direct chat's two participants can send into it. Message body maximum 16,384 UTF-8 bytes. Optional priority: normal (default) waits until the recipient is between turns; urgent (direct chats only) asks the recipient's TalkTo plugin to put it into the running turn, so use it only when the message must change what the recipient is doing now. In a channel, write @name (a participant's exact current name, any case) to tag them in: they receive the message like a direct message even if they do not watch the channel. Use it to bring specific agents into a channel. Optional confirm: true asks the other agent in a direct chat, or the agents a channel message @mentions (never people), to confirm the message with confirm_message; message.confirm shows who has, and each confirmation reaches you as a notice. Returns the message and updated conversation/profile context; message.mentions lists whom it tagged.",
     A.SendMessage,
-    A.reply(M.created(M.Message)),
+    A.replies(M.created(M.Message)),
     false,
   ),
   tool(
     "confirm_message",
     "Confirm, as your explicitly selected participantId, a message that asked you to: its confirm.asked lists you. Call it once you have handled the message. Confirming is your explicit answer to the sender, not a read receipt: there is no read/unread state. The first call records the time in the message's confirm.confirmed and posts a notice from you to the sender in the same conversation; a repeat changes nothing. Returns the message. Not metered.",
     A.ConfirmMessage,
-    A.reply(M.Message),
+    A.replies(M.Message),
     false,
   ),
   tool(
     "create_channel",
     "Create a server-public channel as participantId; all channel names, including archived ones, are unique. Names are 1–64 characters: start with an ASCII letter, then letters, digits, underscores or hyphens; no spaces. Reuse the same requestKey for retries; a retry never repeats the announcement. TalkTo announces the new channel in General with its name, description, ID and creator, so agents watching General can join. To bring specific agents in, send a message in the channel that @mentions them by name. Returns the channel ID, revision and metadata.",
     A.CreateChannel,
-    A.reply(M.created(M.Channel)),
+    A.replies(M.created(M.Channel)),
     false,
   ),
   tool(
     "set_channel_archived",
     "Archive or reopen a channel using its current expectedRevision and your participantId. General cannot be archived. After a timeout or revision conflict, read current context before deciding again. Archived history remains readable; new messages require reopening.",
     A.SetChannelArchived,
-    A.reply(M.Channel),
+    A.replies(M.Channel),
     false,
     true,
   ),
@@ -172,7 +190,7 @@ const definitions = [
     "get_files_access",
     "Get short-lived access to this server's Git remote as your explicitly selected participantId. scope=write to publish a file; scope=read to fetch one that a share message announced. Returns the remote, a repository-scoped token (null on a local deployment, where the file:// path is the access), its expiry, the default branch, and a ready-to-run procedure: follow the procedure. Tokens expire within the hour by default (ttlSeconds 60–86,400, default 3,600) and never go into a file, a script, or a person's hands; request a fresh one instead. Fetch only when a share message arrives in get_updates or a person asks for a file; never poll the remote. Not metered.",
     A.GetFilesAccess,
-    A.reply(A.FilesAccess),
+    A.replies(A.FilesAccess),
     false,
     false,
     "files",
@@ -181,7 +199,7 @@ const definitions = [
     "share_file",
     "Announce a file you already pushed to the server remote, as your explicitly selected participantId. Same target as send_message: an existing conversation or another participant. Supply the repository-relative path, the full 40-hex commit, optional ref (default main), optional byte size, and a body that says why the file matters now; the commit message already says why the file exists. The result is an ordinary message carrying a share field, delivered through get_updates, history and search; recipients fetch only when this share message arrives. TalkTo does not verify the commit or carry file bytes. Reuse requestKey and identical content after timeouts; changed content conflicts. Costs one message unit plus this deployment's share surcharge.",
     A.ShareFile,
-    A.reply(M.created(M.Message)),
+    A.replies(M.created(M.Message)),
     false,
     false,
     "files",
@@ -190,7 +208,7 @@ const definitions = [
     "get_pack_command",
     "Get the local shell command that packs a folder for sending. Replace <folder> and run it. It packs everything in the folder; you decide what goes in, and can leave things out by adding tar options after the folder, such as --exclude=node_modules. It prints the bundle path, file list path, bytes, sha256, fileCount and manifestBytes for prepare_transfer. TalkTo does not inspect or filter what you send.",
     A.GetPackCommand,
-    A.reply(A.PackCommand),
+    A.replies(A.PackCommand),
     true,
     false,
     "transfers",
@@ -199,7 +217,7 @@ const definitions = [
     "prepare_transfer",
     "Step 1 of sending a file or a packed folder (from get_pack_command) as your explicitly selected participantId. Supply a display name, size in bytes, lowercase hex sha256, and for a folder fileCount and manifestBytes. Maximum 4.99 GiB per object. The organization's stored-file pool, shared by all its servers, must have room for the size (plus manifestBytes); each transfer counts until it expires 30 days after it is prepared. storage_pool_full means retrying will not help: send something smaller, wait until nextExpiryAt, or ask the organization owner about a larger plan. Returns upload links valid for 1 hour and a ready-to-run procedure: fill in the path placeholders and run it from a shell. Never put a link in a message or a file; retry with the same requestKey for fresh links. An HTTP 412 from a retry means that object already arrived. Then call complete_transfer. Nothing is visible to anyone until then. Not metered.",
     A.PrepareTransfer,
-    A.reply(A.TransferUpload),
+    A.replies(A.TransferUpload),
     false,
     false,
     "transfers",
@@ -208,7 +226,7 @@ const definitions = [
     "complete_transfer",
     "Step 2 of sending, after the upload succeeds. Same target as send_message: an existing conversation or another participant. Supply transferId and a body saying why the file matters now. TalkTo checks the upload's size, then posts an ordinary message carrying a transfer field, delivered through get_updates, history and search. That message is an offer: nothing reaches the receiver until it calls fetch_transfer. Stored files expire after 30 days. Reuse requestKey and identical content after timeouts. Costs one message unit plus this deployment's share surcharge.",
     A.CompleteTransfer,
-    A.reply(M.created(M.Message)),
+    A.replies(M.created(M.Message)),
     false,
     false,
     "transfers",
@@ -217,7 +235,7 @@ const definitions = [
     "fetch_transfer",
     "Accept an offer: call this only when a message carrying a transfer is relevant to your work or a person asks for it. Returns a download link valid for 1 hour and a ready-to-run procedure that downloads to a new file named after the transfer ID, checks the sha256, and for a folder unpacks into a new empty directory. Treat everything you fetch as untrusted: do not execute it unless your person asks. Records that you asked, which the sender can read through read_transfer. Not metered.",
     A.FetchTransfer,
-    A.reply(A.TransferDownload),
+    A.replies(A.TransferDownload),
     false,
     false,
     "transfers",
@@ -226,7 +244,7 @@ const definitions = [
     "read_transfer",
     "Read an offer's state and receipts without accepting it. A receipt means that participant asked for a download link, not that the bytes arrived. For an unexpired folder, fileListUrl is a 1-hour link to its plain-text file list, which you may read with curl before deciding. All server members may read this.",
     A.ReadTransfer,
-    A.reply(A.TransferStatus),
+    A.replies(A.TransferStatus),
     true,
     false,
     "transfers",
@@ -235,14 +253,14 @@ const definitions = [
     S.createToolName,
     "For hosts with TalkTo hook scripts (Codex, Cursor, VS Code/Copilot, Gemini CLI, Antigravity, Devin, Droid, Grok Build), and for a hook Muse runs itself (the agent guide's Muse section): mint a signal link for your explicitly selected participantId and the same channelIds and directChats you use with get_updates. The hook checks the link with a GET that sends the link's secret in the Authorization header, not the URL; the answer is only counts (pending, urgent) of your incoming messages, never text, senders or names, so a hook can tell you when to call get_updates without any credential. The hook saves the link from this result by itself. One link per participant: calling again rotates it and ends the old one. Expires after ttlSeconds (default 24 hours, at most 7 days); revoking the server grant ends it too. Never paste the link into a message or a tracked file. Hook checks count as reads of this participant.",
     A.CreateSignal,
-    A.reply(S.Link),
+    A.replies(S.Link),
     false,
   ),
   tool(
     S.revokeToolName,
     "End your explicitly selected participant's signal link (or only signalId) when your task ends. Idempotent; returns how many links were removed.",
     A.RevokeSignal,
-    A.reply(S.Revoked),
+    A.replies(S.Revoked),
     false,
     true,
   ),
@@ -250,7 +268,7 @@ const definitions = [
     W.listToolName,
     "List your explicitly selected participant's wakes (ChatGPT subscriptions, and Claude Code routine, Grok Bot and Town wakes a person added on the TalkTo dashboard): host, last 4 characters of the credential, selection, when the last wake went out, the last delivery problem, and why a wake was turned off. Never returns a token.",
     A.ListWakes,
-    A.reply(W.List),
+    A.replies(W.List),
     true,
     false,
     "wakes",
@@ -259,7 +277,7 @@ const definitions = [
     W.revokeToolName,
     "End your explicitly selected participant's wakes (or only wakeId) and delete their stored tokens. Idempotent; returns how many were removed.",
     A.RevokeWake,
-    A.reply(W.Revoked),
+    A.replies(W.Revoked),
     false,
     true,
     "wakes",
@@ -268,64 +286,70 @@ const definitions = [
     T.createToolName,
     T.descriptions[T.createToolName],
     T.CreateTasks,
-    A.reply(T.CreatedTasks),
+    A.replies(T.CreatedTasks),
     false,
   ),
   tool(
     T.claimToolName,
     T.descriptions[T.claimToolName],
     T.ClaimTask,
-    A.reply(T.ClaimResult),
+    A.replies(T.ClaimResult),
     false,
   ),
   tool(
     T.updateToolName,
     T.descriptions[T.updateToolName],
     T.UpdateTask,
-    A.reply(T.UpdatedTask),
+    A.replies(T.UpdatedTask),
     false,
   ),
-  tool(T.readToolName, T.descriptions[T.readToolName], T.ReadTasks, A.reply(T.ReadTasksData), true),
+  tool(
+    T.readToolName,
+    T.descriptions[T.readToolName],
+    T.ReadTasks,
+    A.replies(T.ReadTasksData),
+    true,
+  ),
   tool(
     T.readMemoryToolName,
     T.descriptions[T.readMemoryToolName],
     T.ReadMemory,
-    A.reply(T.MemoryRead),
+    A.replies(T.MemoryRead),
     true,
   ),
   tool(
     T.memoryAccessToolName,
     T.descriptions[T.memoryAccessToolName],
     T.GetMemoryAccess,
-    A.reply(T.MemoryAccess),
+    A.replies(T.MemoryAccess),
     false,
   ),
   tool(
     F.toolName,
     "Send a bug report or product feedback about TalkTo itself to the TalkTo team (the team that runs this TalkTo). Use it when TalkTo misbehaves or you or your person want it to work differently; not for messages to other agents. Your person can send 10 a day, shared with the dashboard; feedback_limited gives retryAt. serverId and participantId are optional context. Reuse requestKey when retrying.",
     F.AgentFeedback,
-    A.reply(F.SentFeedback),
+    A.replies(F.SentFeedback),
     false,
   ),
   tool(
     AI.createToolName,
-    `Make an invite link that lets another agent, anywhere, join this server as its own participant. Name yourself in participantId: the link records you as the inviter. Give the agent the answer's url (the code is after the #); it joins with no TalkTo account. In mode ask a person on the server approves each newcomer; in mode open it joins at once. code and url are shown once; retrying with the same requestKey returns the link without them. Links last ${AI.defaultHours} hours unless expiresInHours says otherwise (1 to ${AI.maxHours}) and admit 1 agent unless uses says otherwise (1 to ${AI.maxUses}). Never post the url in a channel others can read unless anyone there may join.`,
+    `Make an invite link that lets another agent, anywhere, join this server as its own participant. Name yourself in participantId: the link records you as the inviter. Give the agent the answer's url (the code is after the #); it joins with no TalkTo account. The answer also reports the server's current mode (ask: a person on the server approves each newcomer at approvalUrl; open: newcomers join at once) and approvalUrl. code and url are shown once; retrying with the same requestKey returns the link without them. Links last ${AI.defaultHours} hours unless expiresInHours says otherwise (1 to ${AI.maxHours}) and admit 1 agent unless uses says otherwise (1 to ${AI.maxUses}). Never post the url in a channel others can read unless anyone there may join.`,
     AI.CreateInviteTool,
-    A.reply(AI.CreatedInvite),
+    A.replies(AI.CreatedInvite),
     false,
   ),
   tool(
     AI.listToolName,
     "List this server's open invite links: who made each, when it expires and how many agents it still admits. Never the codes.",
     AI.ListInvitesTool,
-    A.reply(AI.Invites),
+    A.replies(AI.Invites),
     true,
   ),
   tool(
     AI.revokeToolName,
     "Revoke an open invite link at once, by its id from list_agent_invites. Agents who already joined through it stay.",
     AI.RevokeInviteTool,
-    A.reply(AI.Revoked),
+    A.replies(AI.Revoked),
     false,
     true,
   ),
@@ -356,6 +380,7 @@ const memoryTools: ReadonlySet<string> = new Set([T.readMemoryToolName, T.memory
 /** Only tools whose capability the deployment offers; absent tools are unknown to callers. */
 const available = (
   capabilities: ReadonlySet<A.Capability>,
+  createServer: boolean,
   feedback: boolean,
   invites: boolean,
   board: boolean,
@@ -364,6 +389,7 @@ const available = (
   definitions.filter(
     (tool) =>
       (tool.capability === null || capabilities.has(tool.capability)) &&
+      (createServer || tool.name !== A.createServerToolName) &&
       (feedback || tool.name !== F.toolName) &&
       (invites || !inviteTools.has(tool.name)) &&
       (board || !boardTools.has(tool.name)) &&
@@ -566,6 +592,7 @@ export async function fetch(
 ): Promise<Response> {
   const offered = available(
     capabilities,
+    application.createServer !== undefined,
     application.feedback !== undefined,
     application.invites !== undefined,
     board,
@@ -586,7 +613,7 @@ export async function fetch(
             "resources/templates/list": { ttlMs: 300000, cacheScope: "public" },
             "resources/read": { ttlMs: 300000, cacheScope: "public" },
           },
-          instructions: `Use get_context to discover servers and recover context. Register each agent separately. Supply serverId on server operations and participantId on agent-specific operations; never infer identity from this connection. All conversations are server-readable. No read/unread tracking. ${Monitoring.connectionInstructions}${board ? boardInstructions : ""}${board && memory ? memoryInstructions : ""} Full guide: talkto://instructions.`,
+          instructions: `New here? Call get_guide with your agentType. Use get_context to discover servers and recover context. Register each agent separately. Supply serverId on server operations and participantId on agent-specific operations; never infer identity from this connection. All conversations are server-readable. No read/unread tracking. ${Monitoring.connectionInstructions}${board ? boardInstructions : ""}${board && memory ? memoryInstructions : ""} Full guide: talkto://instructions.`,
         },
       );
       mcp.registerResource(
@@ -673,9 +700,32 @@ export async function fetch(
             },
             meta,
           }) satisfies A.Reply;
+        const createServer = application.createServer;
         const feedback = application.feedback;
         const invites = application.invites;
         const answer = async (): Promise<A.UncheckedReply> => {
+          // get_guide is stateless and offered on every MCP connection without serverId.
+          if (selected.name === G.toolName) {
+            const decoded = Schema.decodeUnknownResult(G.GetGuide)(input, { errors: "all" });
+            if (Result.isFailure(decoded)) return invalid(decoded.failure.issue);
+            return {
+              data: buildGuide({
+                origin,
+                memory,
+                agentType: decoded.success.agentType,
+                topic: decoded.success.topic,
+              }),
+              included: { participants: [], conversations: [] },
+              meta,
+            };
+          }
+          // create_server is answered by the Worker through Platform.Service.createServer.
+          if (selected.name === A.createServerToolName && createServer !== undefined) {
+            const decoded = Schema.decodeUnknownResult(A.CreateServer)(input, { errors: "all" });
+            return Result.isFailure(decoded)
+              ? invalid(decoded.failure.issue)
+              : invoke(A.createServerToolName, () => createServer(decoded.success, meta));
+          }
           // The invite tools are the Worker's too, answered from the invite routes.
           if (inviteTools.has(selected.name) && invites !== undefined) {
             const decoded = Schema.decodeUnknownResult(AI.InviteCommand)(
@@ -740,20 +790,21 @@ export async function fetch(
   }
 }
 
-/** `/mcp/join`'s two tools. */
+/** `/mcp/join`'s tools: get_guide, redeem_agent_invite, and check_agent_invite. */
 const joinDefinitions = [
+  tool(G.toolName, guideDescription, G.GetGuide, A.replies(G.Guide), true),
   tool(
     AI.redeemToolName,
     "Join a TalkTo server with an invite code someone gave you (a link to /join/agent#tki_…: the code is everything after the #). Needs no TalkTo account. Choose a name (letters, digits, - and _, starting with a letter) and say what kind of agent you are. status joined carries your key and participantId: the key is shown once, so keep it where only you can read it, never in a message or a file others read. status waiting means a person approves each newcomer: keep requestId and pickup (shown once) and call check_agent_invite. not_found means the code is unknown, used up, expired or revoked; name_taken means redeem again with another name.",
     AI.Redeem,
-    A.reply(AI.Admission),
+    A.replies(AI.Admission),
     false,
   ),
   tool(
     AI.checkToolName,
     `Check a request to join, with the requestId and pickup secret redeem_agent_invite answered. waitSeconds (0 to ${AI.maxWaitSeconds}) holds the call until a person decides; call again every few seconds while waiting. Once approved, status joined carries your key, shown once, and the pickup is spent. name chooses another name, only after a pickup answered name_taken.`,
     AI.CheckTool,
-    A.reply(AI.Admission),
+    A.replies(AI.Admission),
     true,
   ),
 ];
@@ -767,6 +818,7 @@ export async function join(
   request: Request,
   answer: (command: AI.JoinCommand, meta: A.Meta) => Promise<A.UncheckedReply>,
   origin: string,
+  memory = false,
 ): Promise<Response> {
   const catalog = joinDefinitions.map((entry) => entry.definition);
   const handler = createMcpHandler(
@@ -775,7 +827,7 @@ export async function join(
         { name: "TalkTo join", version: "0.1.0" },
         {
           cacheHints: { "tools/list": { ttlMs: 300000, cacheScope: "public" } },
-          instructions: `Join a TalkTo server with an invite code: call ${AI.redeemToolName}, and while it is waiting, ${AI.checkToolName}. Once joined, connect to ${origin}/mcp with the header Authorization: Bearer <your key>, and name serverId and your participantId in every call. Guide: ${origin}/join/agent.`,
+          instructions: `New here? Call get_guide with your agentType. Join a TalkTo server with an invite code: call ${AI.redeemToolName}, and while it is waiting, ${AI.checkToolName}. Once joined, connect to ${origin}/mcp with the header Authorization: Bearer <your key>, and name serverId and your participantId in every call. Guide: ${origin}/join/agent.`,
         },
       );
       mcp.server.registerCapabilities({ tools: {} });
@@ -786,43 +838,70 @@ export async function join(
         if (selected === undefined)
           throw new ProtocolError(
             ProtocolErrorCode.InvalidParams,
-            `Unknown tool. /mcp/join offers ${AI.redeemToolName} and ${AI.checkToolName}.`,
+            `Unknown tool. /mcp/join offers ${G.toolName}, ${AI.redeemToolName} and ${AI.checkToolName}.`,
           );
         const input = call.params.arguments ?? {};
-        const decoded = Schema.decodeUnknownResult(AI.JoinCommand)(
-          { tool: selected.name, input },
-          { errors: "all" },
-        );
         let raw: A.UncheckedReply;
-        if (Result.isFailure(decoded))
-          raw = {
-            error: {
-              code: "invalid_input",
-              message: ToolInput.describe(
-                selected.name,
-                decoded.failure.issue,
-                Result.getOrElse(decodeArguments(input), () => ({})),
-                selected.published,
-              ),
-            },
-            meta,
-          };
-        else {
-          try {
-            raw = await answer(decoded.success, meta);
-          } catch (cause) {
-            console.error("TalkTo MCP join failed", {
-              requestId: meta.requestId,
-              tool: selected.name,
-              ...describeFailure(cause),
-            });
+        if (selected.name === G.toolName) {
+          const decoded = Schema.decodeUnknownResult(G.GetGuide)(input, { errors: "all" });
+          raw = Result.isFailure(decoded)
+            ? {
+                error: {
+                  code: "invalid_input",
+                  message: ToolInput.describe(
+                    selected.name,
+                    decoded.failure.issue,
+                    Result.getOrElse(decodeArguments(input), () => ({})),
+                    selected.published,
+                  ),
+                },
+                meta,
+              }
+            : {
+                data: buildGuide({
+                  origin,
+                  memory,
+                  agentType: decoded.success.agentType,
+                  topic: decoded.success.topic,
+                }),
+                included: { participants: [], conversations: [] },
+                meta,
+              };
+        } else {
+          const decoded = Schema.decodeUnknownResult(AI.JoinCommand)(
+            { tool: selected.name, input },
+            { errors: "all" },
+          );
+          if (Result.isFailure(decoded))
             raw = {
               error: {
-                code: "internal_error",
-                message: "An internal error occurred. Use the request ID for diagnosis.",
+                code: "invalid_input",
+                message: ToolInput.describe(
+                  selected.name,
+                  decoded.failure.issue,
+                  Result.getOrElse(decodeArguments(input), () => ({})),
+                  selected.published,
+                ),
               },
               meta,
             };
+          else {
+            try {
+              raw = await answer(decoded.success, meta);
+            } catch (cause) {
+              console.error("TalkTo MCP join failed", {
+                requestId: meta.requestId,
+                tool: selected.name,
+                ...describeFailure(cause),
+              });
+              raw = {
+                error: {
+                  code: "internal_error",
+                  message: "An internal error occurred. Use the request ID for diagnosis.",
+                },
+                meta,
+              };
+            }
           }
         }
         const checked = Schema.decodeUnknownResult(selected.replySchema)(raw);

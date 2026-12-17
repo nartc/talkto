@@ -9,6 +9,7 @@ import * as W from "./wake.js";
 import * as R from "./renames.js";
 import * as Removals from "./removals.js";
 import * as F from "./feedback.js";
+import * as G from "./guide.js";
 import * as T from "./tasks.js";
 import * as AI from "./agent-invites.js";
 
@@ -308,12 +309,29 @@ export type ListWakes = typeof ListWakes.Type;
 export const Capability = Schema.Literals(["files", "transfers", "wakes", "wake_tokens"]);
 /** Parsed capability name. */
 export type Capability = typeof Capability.Type;
+/** Create a TalkTo server in one of your organizations; omits accountId when you belong to one. */
+export const createServerToolName = "create_server";
+export const CreateServer = Schema.Struct({
+  accountId: Schema.optionalKey(P.AccountId),
+  ...P.CreateServer.fields,
+}).annotate(strict);
+/** Parsed server creation request. */
+export type CreateServer = typeof CreateServer.Type;
+/** Organization ID and name returned by server discovery so agents can pass accountId to create_server. */
+export const OrganizationSummary = Schema.Struct({
+  id: P.AccountId,
+  name: M.ServerName,
+});
+/** Parsed organization summary. */
+export interface OrganizationSummary extends Schema.Schema.Type<typeof OrganizationSummary> {}
 /**
- * Stable names, scoped to this MCP server by the client. `send_feedback` and the invite tools are
- * answered by the Worker and are not server-object `Command`s.
+ * Stable names, scoped to this MCP server by the client. `create_server`, `send_feedback` and the
+ * invite tools are answered by the Worker and are not server-object `Command`s.
  */
 export const ToolName = Schema.Literals([
+  G.toolName,
   "get_context",
+  createServerToolName,
   U.toolName,
   "register_participant",
   R.toolName,
@@ -411,6 +429,8 @@ export type Context = typeof Context.Type;
 export const Discovery = Schema.Struct({
   kind: Schema.Literal("servers"),
   ...M.page(Schema.Union([P.Server, M.Server])).fields,
+  /** Organizations the signed-in person belongs to, returned on the first hosted discovery page. */
+  organizations: Schema.optionalKey(Schema.Array(OrganizationSummary)),
 });
 /** Context or a single continued directory. */
 export const ContextData = Schema.Union([
@@ -445,10 +465,35 @@ export const Failure = Schema.Struct({
 /** Build the tool-specific response schema, including expected failures. */
 export const reply = <S extends Schema.Top>(data: S) =>
   Schema.Union([Schema.Struct({ data, included: M.Included, meta: Meta }), Failure]);
+/**
+ * A next action as listed in a tool's outputSchema: the tool and its arguments, not every tool's
+ * input schema again. `NextAction` names each tool's arguments exactly, which put about 50 KB into
+ * every reply branch of every tool: 3.5 MB of tools/list for 30 tools, over ChatGPT's 3 MB limit
+ * (plannotator/talkto#6). Each tool's own inputSchema already describes its arguments, and replies
+ * are still checked against `reply` before they are sent.
+ */
+const ListedNextAction = Schema.Struct({
+  reason: Schema.String,
+  tool: Schema.String,
+  arguments: Schema.Record(Schema.String, Schema.Unknown),
+});
+const ListedMeta = Schema.Struct({ ...Meta.fields, nextActions: Schema.Array(ListedNextAction) });
+const listedReply = (data: Schema.Top, included: Schema.Top) =>
+  Schema.Union([
+    Schema.Struct({ data, included, meta: ListedMeta }),
+    Schema.Struct({ ...Failure.fields, meta: ListedMeta }),
+  ]);
+/** A tool's reply schema (checked before sending) and the slimmer one it lists to MCP hosts. */
+export const replies = <S extends Schema.Top>(data: S) => ({
+  reply: reply(data),
+  listed: listedReply(data, M.Included),
+});
 /** Full validated response vocabulary for private RPC transport. */
 const standardReply = reply(
   Schema.Union([
+    G.Guide,
     ContextData,
+    P.Server,
     RegistrationData,
     R.Result,
     Removals.Result,
@@ -484,6 +529,11 @@ export const UpdatesReply = Schema.Union([
   Schema.Struct({ data: U.Page, included: U.Included, meta: Meta }),
   Failure,
 ]);
+/** get_updates' reply schema and the one it lists to MCP hosts (see `replies`). */
+export const updatesReplies = {
+  reply: UpdatesReply,
+  listed: listedReply(U.Page, U.Included),
+};
 /** Complete private-RPC response vocabulary, including compact updates. */
 export const Reply = Schema.Union([standardReply, UpdatesReply]);
 /** Decoded tool response. */

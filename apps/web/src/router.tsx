@@ -29,6 +29,8 @@ const Search = Schema.Struct({
   channel: Schema.optional(Schema.String),
   tab: Schema.optional(Schema.String),
   state: Schema.optional(Schema.String),
+  // The Agents tab's Invites page (agent-invites-panel.tsx).
+  view: Schema.optional(Schema.Literal("invites")),
   // The Board's task list (board.tsx): its tab, agent and label filters.
   list: Schema.optional(Schema.String),
   agent: Schema.optional(Schema.String),
@@ -37,6 +39,10 @@ const Search = Schema.Struct({
   connect: Schema.optional(Schema.Literal("agents")),
   // `?feedback=1` (the public footer's link) opens the Feedback dialog once, then is removed.
   feedback: Schema.optional(Schema.Literal(1)),
+  // `/app/account/api-keys?new=1&name=...&access=full` pre-opens and pre-fills the Make a key dialog.
+  new: Schema.optional(Schema.Union([Schema.Literal(1), Schema.Literal(true)])),
+  name: Schema.optional(Text),
+  access: Schema.optional(Schema.Literals(["full", "read"])),
   range: Schema.optional(D.TimelineRange),
   at: Schema.optional(M.Timestamp),
   start: Schema.optional(M.Timestamp),

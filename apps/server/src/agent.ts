@@ -581,7 +581,10 @@ export const execute = Effect.fn("Agent.execute")(function* (
           minIntervalSeconds: S.minIntervalSeconds,
           procedure: Signals.procedure,
         },
-        meta,
+        meta: {
+          ...meta,
+          instructions: { ...meta.instructions, text: Signals.watcherInstructions },
+        },
       };
     }
     case S.revokeToolName:

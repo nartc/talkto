@@ -446,6 +446,15 @@
   align-items: center;
   padding: 0 16px;
 }
+/* On wide screens, with the server menu beside the board: State wide enough for "Attempt 10 of
+   10", a flexible Agent column, and the rest to the title, at every width, so nothing jumps. */
+@media (min-width: 960px) {
+  .board-cols,
+  .board-tr {
+    grid-template-columns: 56px minmax(0, 1fr) 120px minmax(112px, 0.45fr) 88px 88px;
+    column-gap: 12px;
+  }
+}
 .board-cols {
   height: 36px;
   border-bottom: 1px solid var(--subtle-line);

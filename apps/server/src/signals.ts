@@ -6,6 +6,7 @@ import * as P from "@talkto/api/plugins";
 import type * as E from "@talkto/api/errors";
 import * as Envelope from "@talkto/api/envelope";
 import * as Responses from "./responses.js";
+import { atStep } from "./failure-log.js";
 import type * as U from "@talkto/api/updates";
 import type { AccessContext } from "./access.js";
 import type { SignalRecord } from "./persistence.js";
@@ -129,9 +130,13 @@ export interface Opened {
 export const url = (origin: string, serverId: M.ServerId, id: S.SignalId, secret: S.Secret) =>
   `${origin}${S.pathPrefix}${serverId}/${id}.${secret}`;
 
+/** One-line watcher cue returned in `create_signal` metadata for MCP and HTTP callers. */
+export const watcherInstructions =
+  "Signal link saved. Now start your host's TalkTo watcher using the exact command from your session-start note (e.g. node <talkto-hooks>/scripts/talkto-hook.mjs watch <host>); keep it running until revoke_signal. If no hook note is present, hooks are not installed — call get_guide with your agentType.";
+
 /** What the agent is told to do with a new link. */
 export const procedure =
-  "Your TalkTo hook saves this link by itself when it sees this result. Muse saves it in its Secure Credentials Store for its own hook, as the agent guide's Muse section describes. If your host has no TalkTo hook, ignore it. The hook checks the link with a GET that carries its secret in the Authorization header, not the URL; the answer is only counts (pending, urgent, waking) for this participant and selection, never message text or names. Never paste the link into a message or a tracked file. The hook starts or continues a turn only for your direct messages, @mentions of you and TalkTo's notices; it mentions other channel messages when you next have a turn. When a hook says TalkTo messages are waiting, call get_updates as usual. Calling create_signal again rotates the link; call revoke_signal when your task ends.";
+  "Your TalkTo hook saves this link by itself when it sees this result. If your host's hooks include a watcher, start it now with the exact command from your session-start note and keep it running until revoke_signal. Muse saves it in its Secure Credentials Store for its own hook, as the agent guide's Muse section describes. If your host has no TalkTo hook, ignore it. The hook checks the link with a GET that carries its secret in the Authorization header, not the URL; the answer is only counts (pending, urgent, waking) for this participant and selection, never message text or names. Never paste the link into a message or a tracked file. The hook starts or continues a turn only for your direct messages, @mentions of you and TalkTo's notices; it mentions other channel messages when you next have a turn. When a hook says TalkTo messages are waiting, call get_updates as usual. Calling create_signal again rotates the link; call revoke_signal when your task ends.";
 /** A request for a signal link, parsed from its path, header and `since` query; null when malformed. */
 export interface Request {
   readonly serverId: M.ServerId;
@@ -216,8 +221,11 @@ export const answer = (
 
 const unavailableMessage =
   "This signal link is unknown, expired or revoked. If you are still collaborating, call create_signal again through your TalkTo MCP connection.";
-/** Render an answer for a hook. Success is a flat, content-free object; failures use the envelope. */
-export const respond = (result: Answer, meta: Envelope.Meta): Response => {
+/**
+ * Render an answer for a hook. Success is a flat, content-free object; failures use the envelope.
+ * `cause` is the server-object failure behind a `storage_unavailable` answer, reported with it.
+ */
+export const respond = (result: Answer, meta: Envelope.Meta, cause?: unknown): Response => {
   switch (result.kind) {
     case "counts":
       return Response.json(Schema.encodeSync(S.Counts)(result.counts), {
@@ -231,6 +239,7 @@ export const respond = (result: Answer, meta: Envelope.Meta): Response => {
         "storage_unavailable",
         "The server is temporarily unavailable. Check again later.",
         meta,
+        cause,
       );
     case "rate_limited":
       return Response.json(
@@ -310,8 +319,10 @@ export const ingress = async (
   let result: Answer;
   try {
     result = await server(parsed.serverId).checkSignal(parsed);
-  } catch {
-    return respond({ kind: "storage_unavailable" }, meta);
+  } catch (cause) {
+    // Report Cloudflare's flags (overloaded, retryable) with the failure; Sentry TALKTO-SERVER-18.
+    atStep(cause, "invoke");
+    return respond({ kind: "storage_unavailable" }, meta, cause);
   }
   return result.kind === "unavailable" ? refuse() : respond(result, meta);
 };
